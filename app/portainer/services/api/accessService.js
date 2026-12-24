@@ -1,6 +1,7 @@
 import _ from 'lodash-es';
 import { UserAccessViewModel } from '../../models/access';
 import { TeamAccessViewModel } from '../../models/access';
+import { toAccessRole } from '../../rbac/models/role';
 
 angular.module('portainer.app').factory('AccessService', [
   '$q',
@@ -26,10 +27,7 @@ angular.module('portainer.app').factory('AccessService', [
 
         const policy = authorized || inherited;
         if (policy && roles) {
-          const role = _.find(roles, { Id: policy.RoleId });
-          if (role) {
-            access.Role = role;
-          }
+          access.Role = toAccessRole(policy.RoleId, roles);
         }
 
         if (authorized && inherited) {
@@ -111,8 +109,8 @@ angular.module('portainer.app').factory('AccessService', [
       const newUserPolicies = _.clone(userAccessPolicies);
       const newTeamPolicies = _.clone(teamAccessPolicies);
 
-      _.forEach(selectedUserAccesses, (access) => (newUserPolicies[access.Id] = { RoleId: selectedRoleId ? selectedRoleId : access.Role.Id }));
-      _.forEach(selectedTeamAccesses, (access) => (newTeamPolicies[access.Id] = { RoleId: selectedRoleId ? selectedRoleId : access.Role.Id }));
+      _.forEach(selectedUserAccesses, (access) => (newUserPolicies[access.Id] = { RoleId: selectedRoleId ?? access.Role.Id }));
+      _.forEach(selectedTeamAccesses, (access) => (newTeamPolicies[access.Id] = { RoleId: selectedRoleId ?? access.Role.Id }));
 
       const accessPolicies = {
         userAccessPolicies: newUserPolicies,

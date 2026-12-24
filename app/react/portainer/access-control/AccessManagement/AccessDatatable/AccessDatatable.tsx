@@ -131,7 +131,7 @@ export function AccessDatatable({
     ) {
       return _.compact(
         Object.entries(accesses).map(([strId, role]) => {
-          if (!strId || !role) {
+          if (typeof role === 'undefined') {
             return undefined;
           }
 

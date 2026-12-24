@@ -60,4 +60,29 @@ describe('EffectiveAccessViewer', () => {
     expect(await screen.findByText('prod-cluster')).toBeInTheDocument();
     expect(screen.getByText('Helpdesk')).toBeInTheDocument();
   });
+
+  it('shows where the access of a default role comes from', async () => {
+    vi.mocked(axios.get).mockResolvedValue({
+      data: [
+        {
+          endpointId: 1,
+          endpointName: 'prod-cluster',
+          roleId: 0,
+          roleName: 'Standard user (default)',
+          rolePriority: 3,
+          accessLocation: 'environment',
+        },
+      ],
+    });
+
+    renderViewer(42);
+
+    expect(await screen.findByText('Standard user (default)')).toBeVisible();
+    expect(
+      screen.getByText(/User access defined on environment/)
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/User access all environments/)
+    ).not.toBeInTheDocument();
+  });
 });

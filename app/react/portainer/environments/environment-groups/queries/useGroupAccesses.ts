@@ -5,6 +5,8 @@ import {
   TeamAccessViewModel,
   UserAccessViewModel,
 } from '@/portainer/models/access';
+import { toAccessRole } from '@/portainer/rbac/models/role';
+import { RoleService } from '@/portainer/rbac/services/role.service';
 import { useUsers } from '@/portainer/users/queries';
 import { useTeams } from '@/react/portainer/users/teams/queries/useTeams';
 import { Access } from '@/react/portainer/access-control/AccessManagement/AccessDatatable/types';
@@ -27,18 +29,23 @@ export function useGroupAccesses(group?: EnvironmentGroup) {
   const teams = teamsQuery.data;
 
   const accesses = useMemo(() => {
+    const roles = RoleService().roles();
     const [authorized, available] = _.partition(
       [...(users || []), ...(teams || [])] as Array<Access>,
-      (access) =>
-        access.Type === 'user'
-          ? !!userPolicies?.[access.Id]
-          : !!teamPolicies?.[access.Id]
+      (access) => !!getPolicy(access)
     );
 
     return {
-      authorizedUsersAndTeams: authorized,
+      authorizedUsersAndTeams: authorized.map((access) => ({
+        ...access,
+        Role: toAccessRole(getPolicy(access)?.RoleId, roles),
+      })),
       availableUsersAndTeams: _.orderBy(available, 'Name', 'asc'),
     };
+
+    function getPolicy({ Id, Type }: Access) {
+      return Type === 'user' ? userPolicies?.[Id] : teamPolicies?.[Id];
+    }
   }, [users, teams, userPolicies, teamPolicies]);
 
   return {

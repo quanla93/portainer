@@ -1,8 +1,11 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { vi } from 'vitest';
 
 import { withTestRouter } from '@/react/test-utils/withRouter';
 import { withTestQueryProvider } from '@/react/test-utils/withTestQuery';
+import { server } from '@/setup-tests/server';
 
 import { AccessDatatable } from './AccessDatatable';
 import { Access } from './types';
@@ -155,6 +158,110 @@ describe('AccessDatatable', () => {
       });
 
       expect(screen.getByText(/logout and login/i)).toBeVisible();
+    });
+  });
+
+  describe('role update', () => {
+    beforeEach(() => {
+      server.use(
+        http.get('/api/roles', () =>
+          HttpResponse.json([
+            { Id: 1, Name: 'Environment administrator' },
+            { Id: 2, Name: 'Helpdesk' },
+            { Id: 3, Name: 'Standard user' },
+            { Id: 4, Name: 'Read-only user' },
+          ])
+        )
+      );
+    });
+
+    function renderRoles(dataset: Array<Access>) {
+      const onUpdate = vi.fn();
+      renderComponent({
+        dataset,
+        onUpdate,
+        isUpdateEnabled: true,
+        showRoles: true,
+        inheritFrom: true,
+      });
+      return onUpdate;
+    }
+
+    function getRow(name: string) {
+      return within(screen.getByRole('row', { name: new RegExp(name) }));
+    }
+
+    it('should only send the edited row, with its new role', async () => {
+      const user = userEvent.setup();
+      const onUpdate = renderRoles([
+        createMockAccess({ Role: { Id: 3, Name: 'Standard user' } }),
+        createMockAccess({
+          Id: 2,
+          Name: 'Other User',
+          Role: { Id: 4, Name: 'Read-only user' },
+        }),
+        createMockAccess({
+          Name: 'Same ID Team',
+          Type: 'team',
+          Role: { Id: 1, Name: 'Environment administrator' },
+        }),
+      ]);
+
+      await user.click(
+        getRow('Test User').getByRole('button', { name: 'Edit' })
+      );
+      const select = await screen.findByRole('combobox', { name: 'Role' });
+      expect(select).toHaveValue('3');
+      await user.selectOptions(select, 'Read-only user');
+      await user.click(screen.getByRole('button', { name: 'Update' }));
+
+      expect(onUpdate).toHaveBeenCalledTimes(1);
+      const [users, teams] = onUpdate.mock.calls[0];
+      expect(users).toEqual([
+        expect.objectContaining({
+          Id: 1,
+          Role: expect.objectContaining({ Id: 4 }),
+        }),
+      ]);
+      expect(teams).toEqual([]);
+    });
+
+    it.each([
+      { Id: 0, Name: 'Standard user (default)' },
+      { Id: 5, Name: 'Unsupported role (read-only)' },
+    ])(
+      'should keep role $Id when editing without changing it',
+      async (role) => {
+        const user = userEvent.setup();
+        const onUpdate = renderRoles([createMockAccess({ Role: role })]);
+
+        expect(screen.getByText(role.Name)).toBeVisible();
+        await user.click(screen.getByRole('button', { name: 'Edit' }));
+        const select = await screen.findByRole('combobox', { name: 'Role' });
+        expect(select).toHaveDisplayValue(role.Name);
+        await user.click(screen.getByRole('button', { name: 'Update' }));
+
+        expect(onUpdate.mock.calls[0][0]).toEqual([
+          expect.objectContaining({
+            Id: 1,
+            Role: expect.objectContaining({ Id: role.Id }),
+          }),
+        ]);
+      }
+    );
+
+    it('should not allow editing an inherited role', () => {
+      renderRoles([
+        createMockAccess({
+          Inherited: true,
+          Role: { Id: 4, Name: 'Read-only user' },
+        }),
+      ]);
+
+      expect(screen.getByText('Read-only user')).toBeVisible();
+      expect(
+        screen.queryByRole('button', { name: 'Edit' })
+      ).not.toBeInTheDocument();
     });
   });
 
