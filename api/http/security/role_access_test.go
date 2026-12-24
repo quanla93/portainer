@@ -125,6 +125,17 @@ func TestAuthorizedEndpointOperation_RoleMatrix(t *testing.T) {
 		{method: "DELETE", path: "/1/azure/subscriptions/1/resourceGroups/a"},
 		{method: "GET", path: "/1/docker/v2/browse/ls", read: true},
 		{method: "DELETE", path: "/1/docker/v2/browse/delete"},
+		{method: "GET", path: "/1/docker/v1/browse/data/ls", read: true},
+		{method: "GET", path: "/1/docker/volumes/browse", read: true},
+		{method: "GET", path: "/1/docker/browse/get"},
+		{method: "GET", path: "/1/docker/v2/browse/get"},
+		{method: "GET", path: "/1/docker/v2/browse/get/"},
+		{method: "GET", path: "/1/docker/v1/browse/data/get"},
+		{method: "GET", path: "/1/docker/v1/browse/app/data/get"},
+		{method: "GET", path: "/1/docker/v2/Browse/GET"},
+		{method: "GET", path: "/1/dockerbrowse/get"},
+		{method: "GET", path: "/1/agent/docker/v2/browse/get"},
+		{method: "GET", path: "/1/agent/kubernetes/v2/browse/get"},
 		{method: "GET", path: "/1/agent/host/info", read: true},
 		{method: "GET", path: "/1/kubernetes/helm", read: true},
 		{method: "POST", path: "/1/kubernetes/helm"},
@@ -175,6 +186,14 @@ func TestAuthorizedEndpointOperation_RoleMatrix(t *testing.T) {
 		{method: "GET", path: "/websocket%2Fexec"},
 		{method: "GET", path: "/%77ebsocket/exec"},
 		{method: "GET", path: "//websocket/exec"},
+		{method: "GET", path: "/1/docker/containers/web/export;x=1"},
+		{method: "GET", path: "/1/docker/containers/web/export%3Bx=1"},
+		{method: "GET", path: "/1/docker/containers/web/export%00"},
+		{method: "GET", path: "/1/docker/containers/web/export%0A"},
+		{method: "GET", path: "/1/docker/containers/web/export%09"},
+		{method: "GET", path: "/1/docker/containers/a%0Ab/export"},
+		{method: "GET", path: "/1/docker/containers/web/export%7F"},
+		{method: "GET", path: "/1/docker/containers/web/export%C2%85"},
 
 		// Headers that change what the request does
 		{method: "GET", path: "/1/kubernetes/api/v1/pods", header: "Upgrade"},
@@ -241,6 +260,7 @@ func TestAuthorizedEndpointOperation_RoleResolution(t *testing.T) {
 			endpointUsers portainer.UserAccessPolicies
 			endpointTeams portainer.TeamAccessPolicies
 			groupUsers    portainer.UserAccessPolicies
+			groupTeams    portainer.TeamAccessPolicies
 			wantErr       error
 		}{
 			{name: "user standard, team read-only", endpointUsers: user(3), endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 4}}},
@@ -249,9 +269,18 @@ func TestAuthorizedEndpointOperation_RoleResolution(t *testing.T) {
 			{name: "unset on environment, read-only on group", endpointUsers: user(0), groupUsers: user(4)},
 			{name: "unknown on environment, standard on group", endpointUsers: user(99), groupUsers: user(3), wantErr: ErrRoleReadOnly},
 			{name: "read-only on group", groupUsers: user(4), wantErr: ErrRoleReadOnly},
+			{name: "teams helpdesk and read-only", endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 2}, teamB: {RoleID: 4}}, wantErr: ErrRoleReadOnly},
+			{name: "teams environment administrator and read-only", endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 4}, teamB: {RoleID: 1}}, wantErr: ErrRoleReadOnly},
+			{name: "teams standard and unknown", endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 3}, teamB: {RoleID: 99}}, wantErr: ErrRoleReadOnly},
+			{name: "standard team on group", groupTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 3}}},
+			{name: "read-only team on group", groupTeams: portainer.TeamAccessPolicies{teamB: {RoleID: 4}}, wantErr: ErrRoleReadOnly},
+			{name: "teams standard and read-only on group", groupTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 3}, teamB: {RoleID: 4}}, wantErr: ErrRoleReadOnly},
+			{name: "read-only team on environment, standard team on group", endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 4}}, groupTeams: portainer.TeamAccessPolicies{teamB: {RoleID: 3}}, wantErr: ErrRoleReadOnly},
+			{name: "standard team on environment, read-only team on group", endpointTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 3}}, groupTeams: portainer.TeamAccessPolicies{teamB: {RoleID: 4}}},
+			{name: "standard user on group, read-only team on group", groupUsers: user(3), groupTeams: portainer.TeamAccessPolicies{teamA: {RoleID: 4}}},
 			{name: "no policy", wantErr: httperrors.ErrEndpointAccessDenied},
 		} {
-			group := &portainer.EndpointGroup{Name: tc.name, UserAccessPolicies: tc.groupUsers}
+			group := &portainer.EndpointGroup{Name: tc.name, UserAccessPolicies: tc.groupUsers, TeamAccessPolicies: tc.groupTeams}
 			require.NoError(t, store.EndpointGroup().Create(group))
 
 			endpoint := &portainer.Endpoint{ID: roleTestEndpointID, GroupID: group.ID, UserAccessPolicies: tc.endpointUsers, TeamAccessPolicies: tc.endpointTeams}

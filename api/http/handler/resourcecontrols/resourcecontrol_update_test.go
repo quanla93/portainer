@@ -104,6 +104,8 @@ func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
 		readOnlyID portainer.EndpointID = 1
 		writableID portainer.EndpointID = 2
 		otherID    portainer.EndpointID = 3
+
+		roleTeamID portainer.TeamID = 1
 	)
 
 	for _, tc := range []struct {
@@ -111,6 +113,7 @@ func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
 		resourceID string
 		rcType     portainer.ResourceControlType
 		roles      map[portainer.EndpointID]portainer.RoleID
+		teamRoles  map[portainer.EndpointID]portainer.RoleID
 		isAdmin    bool
 		want       int
 	}{
@@ -120,7 +123,12 @@ func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
 		{name: "container, no environment", resourceID: "web", rcType: portainer.ContainerResourceControl, want: http.StatusOK},
 		{name: "stack on the read-only environment", resourceID: "1_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusForbidden},
 		{name: "stack on the writable environment", resourceID: "2_my_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusOK},
-		{name: "stack without an environment", resourceID: "web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 3}, want: http.StatusForbidden},
+		{name: "stack without an environment", resourceID: "web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 3}, want: http.StatusOK},
+		{name: "stack without an environment, read-only everywhere", resourceID: "web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, want: http.StatusForbidden},
+		{name: "container, team read-only everywhere", resourceID: "web", rcType: portainer.ContainerResourceControl, teamRoles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, otherID: 2}, want: http.StatusForbidden},
+		{name: "container, team standard on one environment", resourceID: "web", rcType: portainer.ContainerResourceControl, teamRoles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusOK},
+		{name: "stack, team read-only", resourceID: "1_web", rcType: portainer.StackResourceControl, teamRoles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusForbidden},
+		{name: "stack, user standard and team read-only", resourceID: "1_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 3}, teamRoles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, want: http.StatusOK},
 		{name: "stack on a deleted environment, read-only elsewhere", resourceID: "9_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, want: http.StatusForbidden},
 		{name: "stack on a deleted environment, standard elsewhere", resourceID: "9_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 3}, want: http.StatusOK},
 		{name: "administrator with a read-only policy", resourceID: "1_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, isAdmin: true, want: http.StatusOK},
@@ -141,6 +149,9 @@ func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
 					if roleID, ok := tc.roles[id]; ok {
 						endpoint.UserAccessPolicies = portainer.UserAccessPolicies{ownerUserID: {RoleID: roleID}}
 					}
+					if roleID, ok := tc.teamRoles[id]; ok {
+						endpoint.TeamAccessPolicies = portainer.TeamAccessPolicies{roleTeamID: {RoleID: roleID}}
+					}
 
 					if err := tx.Endpoint().Create(endpoint); err != nil {
 						return err
@@ -160,7 +171,10 @@ func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
 			id := strconv.Itoa(int(resourceControls[0].ID))
 			r := httptest.NewRequest(http.MethodPut, "/resource_controls/"+id, strings.NewReader(`{"Public": true}`))
 			r = mux.SetURLVars(r, map[string]string{"id": id})
-			r = r.WithContext(security.StoreRestrictedRequestContext(r, &security.RestrictedRequestContext{IsAdmin: tc.isAdmin, UserID: ownerUserID}))
+			r = r.WithContext(security.StoreRestrictedRequestContext(r, &security.RestrictedRequestContext{
+				IsAdmin: tc.isAdmin, UserID: ownerUserID,
+				UserMemberships: []portainer.TeamMembership{{UserID: ownerUserID, TeamID: roleTeamID, Role: portainer.TeamMember}},
+			}))
 
 			rr := httptest.NewRecorder()
 			code := rr.Code

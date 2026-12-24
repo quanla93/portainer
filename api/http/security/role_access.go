@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/pkg/authorization"
@@ -17,6 +18,9 @@ var (
 	// matched without a trailing slash can absorb the separator before "containers":
 	// /{id}/dockercontainers/{name}/export
 	containerContentPath = regexp.MustCompile(`containers/.+/(export|archive|attach/ws)$`)
+
+	// Agent GET operation that downloads a file from a volume: /browse/get, /v1/browse/{volume}/get
+	volumeContentPath = regexp.MustCompile(`browse/(.+/)?get$`)
 
 	// Kubernetes API calls that use POST but only report the caller's own permissions
 	kubernetesSelfReviewPath = regexp.MustCompile(`^/\d+/kubernetes/apis/(authorization\.k8s\.io/v1/(selfsubjectaccessreviews|selfsubjectrulesreviews)|authentication\.k8s\.io/v1/selfsubjectreviews)$`)
@@ -50,7 +54,7 @@ func isReadOnlyRequest(r *http.Request) bool {
 
 	switch r.Method {
 	case http.MethodGet:
-		return !containerContentPath.MatchString(urlPath)
+		return !containerContentPath.MatchString(urlPath) && !volumeContentPath.MatchString(urlPath)
 	case http.MethodHead, http.MethodOptions:
 		return true
 	case http.MethodPost:
@@ -61,14 +65,15 @@ func isReadOnlyRequest(r *http.Request) bool {
 }
 
 // hasAmbiguousPath reports whether the environment could read the path differently than Portainer:
-// dot segments, repeated slashes, encoded separators, or an escape left after decoding once.
+// dot segments, repeated slashes, encoded separators, an escape left after decoding once, path
+// parameters or control characters.
 func hasAmbiguousPath(r *http.Request) bool {
 	cleaned := path.Clean(r.URL.Path)
 	if r.URL.Path != cleaned && r.URL.Path != cleaned+"/" {
 		return true
 	}
 
-	return strings.Contains(r.URL.Path, "%") || request.ContainsEncodedSeparator(r.URL.EscapedPath())
+	return strings.ContainsAny(r.URL.Path, "%;") || strings.ContainsFunc(r.URL.Path, unicode.IsControl) || request.ContainsEncodedSeparator(r.URL.EscapedPath())
 }
 
 // Some servers normalize underscores in header names to dashes

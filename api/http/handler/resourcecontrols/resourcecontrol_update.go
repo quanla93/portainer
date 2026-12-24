@@ -146,28 +146,25 @@ func updateResourceControlTx(tx dataservices.DataStoreTx, resourceControlID port
 }
 
 // isReadOnlyForResource reports whether the user's role forbids changing who can access the resource.
-// Only stacks record their environment. For any other resource, or when that environment is gone, the
-// user must be read-only on every environment they can access.
+// Only stacks record their environment. For any other resource, or when that environment is unknown or
+// gone, the user must be read-only on every environment they can access.
 func isReadOnlyForResource(tx dataservices.DataStoreTx, resourceControl *portainer.ResourceControl, securityContext *security.RestrictedRequestContext) (bool, error) {
 	if resourceControl.Type == portainer.StackResourceControl {
 		// See stackutils.ResourceControlID
 		prefix, _, _ := strings.Cut(resourceControl.ResourceID, "_")
 
-		endpointID, err := strconv.Atoi(prefix)
-		if err != nil {
-			return true, nil
-		}
+		if endpointID, err := strconv.Atoi(prefix); err == nil {
+			endpoint, err := tx.Endpoint().Endpoint(portainer.EndpointID(endpointID))
+			if err == nil {
+				group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+				if err != nil {
+					return false, err
+				}
 
-		endpoint, err := tx.Endpoint().Endpoint(portainer.EndpointID(endpointID))
-		if err == nil {
-			group, err := tx.EndpointGroup().Read(endpoint.GroupID)
-			if err != nil {
+				return security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, endpoint, group), nil
+			} else if !tx.IsErrObjectNotFound(err) {
 				return false, err
 			}
-
-			return security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, endpoint, group), nil
-		} else if !tx.IsErrObjectNotFound(err) {
-			return false, err
 		}
 	}
 
