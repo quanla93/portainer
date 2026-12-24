@@ -126,6 +126,8 @@
           add team mapping
         </span>
 
+        <div class="small text-muted mt-1">The regex must match the whole claim value, e.g. <code>dev-.*</code> matches every value that starts with dev-.</div>
+
         <div class="col-sm-12 form-inline" ng-repeat="mapping in $ctrl.settings.TeamMemberships.OAuthClaimMappings" style="margin-top: 0.75em">
           <div class="input-group input-group-sm col-sm-5">
             <span class="input-group-addon">claim value regex</span>

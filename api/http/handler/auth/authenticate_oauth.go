@@ -137,9 +137,10 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 
 	claimValue, ok := claims[claimName]
 	if !ok {
-		return nil
+		log.Warn().Str("claim", claimName).Int("user_id", int(user.ID)).Msg("oauth team membership claim is missing, treating the user as having no groups")
 	}
 
+	// A missing, empty or unsupported claim means that the user has no groups, so the mapped teams are still revoked below
 	var claimGroups []string
 	switch v := claimValue.(type) {
 	case string:
@@ -154,10 +155,6 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 		claimGroups = v
 	}
 
-	if len(claimGroups) == 0 {
-		return nil
-	}
-
 	userMemberships, err := handler.DataStore.TeamMembership().TeamMembershipsByUserID(user.ID)
 	if err != nil {
 		return err
@@ -169,25 +166,27 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 	}
 
 	shouldBeInTeams := make(map[portainer.TeamID]bool)
-	matchedAnyRule := false
 
 	for _, mapping := range settings.TeamMemberships.OAuthClaimMappings {
 		if mapping.ClaimValRegex == "" || mapping.Team == 0 {
 			continue
 		}
 
-		re, err := regexp.Compile(mapping.ClaimValRegex)
+		re, err := compileClaimValueRegex(mapping.ClaimValRegex)
 		if err != nil {
 			log.Warn().Err(err).Str("regex", mapping.ClaimValRegex).Msg("failed to compile oauth claim value regex")
 			continue
 		}
 
 		for _, group := range claimGroups {
-			if re.MatchString(group) {
+			if group != "" && re.MatchString(group) {
 				shouldBeInTeams[mapping.Team] = true
-				matchedAnyRule = true
 			}
 		}
+	}
+
+	if len(shouldBeInTeams) == 0 && settings.DefaultTeamID != 0 {
+		shouldBeInTeams[settings.DefaultTeamID] = true
 	}
 
 	for _, mapping := range settings.TeamMemberships.OAuthClaimMappings {
@@ -216,19 +215,16 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 		}
 	}
 
-	if !matchedAnyRule && settings.DefaultTeamID != 0 {
-		if _, exists := assignedTeams[settings.DefaultTeamID]; !exists {
-			membership := &portainer.TeamMembership{
-				UserID: user.ID,
-				TeamID: settings.DefaultTeamID,
-				Role:   portainer.TeamMember,
-			}
-			err := handler.DataStore.TeamMembership().Create(membership)
-			if err != nil {
-				log.Warn().Err(err).Msg("unable to add user to default team")
-			}
-		}
+	return nil
+}
+
+// compileClaimValueRegex compiles a claim mapping regex so that it only matches a whole claim value.
+func compileClaimValueRegex(pattern string) (*regexp.Regexp, error) {
+	// Compile the pattern on its own first: one with unbalanced parentheses, such as "a)|(b",
+	// is invalid but would become valid, and escape the anchors, once wrapped
+	if _, err := regexp.Compile(pattern); err != nil {
+		return nil, err
 	}
 
-	return nil
+	return regexp.Compile("^(?:" + pattern + ")$")
 }

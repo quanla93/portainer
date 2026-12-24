@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,4 +83,104 @@ func TestValidateOAuth_UsernameMatching(t *testing.T) {
 
 	// A kelvin sign look-alike is created as its own user, not stored under the existing name
 	f("kate", "\u212Aate", true, http.StatusOK, "\u212Aate")
+}
+
+func TestSyncUserTeamsWithOAuthClaims(t *testing.T) {
+	t.Parallel()
+
+	const (
+		mappedTeam portainer.TeamID = iota + 1
+		otherMappedTeam
+		unmappedTeam
+		defaultTeam
+	)
+
+	mapTo := func(team portainer.TeamID, regex string) portainer.OAuthClaimMapping {
+		return portainer.OAuthClaimMapping{ClaimValRegex: regex, Team: team}
+	}
+	groups := func(values ...any) map[string]any {
+		return map[string]any{"groups": values}
+	}
+	admins := []portainer.OAuthClaimMapping{mapTo(mappedTeam, "admins")}
+
+	tests := []struct {
+		name        string
+		disabled    bool
+		noClaimName bool
+		mappings    []portainer.OAuthClaimMapping
+		defaultTeam portainer.TeamID
+		claims      map[string]any
+		initial     []portainer.TeamID
+		expected    []portainer.TeamID
+	}{
+		{name: "partial match with prefix is rejected", mappings: admins, claims: groups("not-admins")},
+		{name: "partial match with suffix is rejected", mappings: admins, claims: groups("admins-readonly")},
+		{name: "partial match revokes the mapped team", mappings: admins, claims: groups("not-admins"), initial: []portainer.TeamID{mappedTeam}},
+		{name: "full match", mappings: admins, claims: groups("users", "admins"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "explicit wildcard still matches a substring", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, ".*admins.*")}, claims: groups("not-admins"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "alternation matches its last branch", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "admins|ops")}, claims: groups("ops"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "alternation is anchored on every branch", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "admins|ops")}, claims: groups("admins-readonly", "devops")},
+		{name: "already anchored pattern matches", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "^admins$")}, claims: groups("admins"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "already anchored pattern rejects a partial match", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "^admins$")}, claims: groups("not-admins")},
+		{name: "unbalanced pattern stays invalid", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "admins)|(ops")}, claims: groups("admins-readonly")},
+		{name: "empty list claim revokes mapped teams only", mappings: admins, claims: groups(), initial: []portainer.TeamID{mappedTeam, unmappedTeam}, expected: []portainer.TeamID{unmappedTeam}},
+		{name: "empty string claim never matches", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, ".*")}, claims: map[string]any{"groups": ""}, initial: []portainer.TeamID{mappedTeam}},
+		{name: "missing claim revokes mapped teams only", mappings: admins, claims: map[string]any{"sub": "user"}, initial: []portainer.TeamID{mappedTeam, unmappedTeam}, expected: []portainer.TeamID{unmappedTeam}},
+		{name: "missing claim assigns the default team", mappings: admins, defaultTeam: defaultTeam, initial: []portainer.TeamID{mappedTeam}, expected: []portainer.TeamID{defaultTeam}},
+		{name: "unsupported claim type revokes mapped teams", mappings: admins, claims: map[string]any{"groups": 42.0}, initial: []portainer.TeamID{mappedTeam}},
+		{name: "string claim", mappings: admins, claims: map[string]any{"groups": "admins"}, expected: []portainer.TeamID{mappedTeam}},
+		{name: "unmapped team is kept on match", mappings: admins, claims: groups("admins"), initial: []portainer.TeamID{unmappedTeam}, expected: []portainer.TeamID{mappedTeam, unmappedTeam}},
+		{name: "default team is not assigned on match", mappings: admins, defaultTeam: defaultTeam, claims: groups("admins"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "mapped default team is kept when nothing matches", mappings: admins, defaultTeam: mappedTeam, claims: groups("users"), initial: []portainer.TeamID{mappedTeam}, expected: []portainer.TeamID{mappedTeam}},
+		{name: "mapped default team is assigned when nothing matches", mappings: admins, defaultTeam: mappedTeam, claims: groups("users"), expected: []portainer.TeamID{mappedTeam}},
+		{name: "mapped default team is revoked when another team matches", mappings: []portainer.OAuthClaimMapping{mapTo(mappedTeam, "admins"), mapTo(otherMappedTeam, "ops")}, defaultTeam: mappedTeam, claims: groups("ops"), initial: []portainer.TeamID{mappedTeam}, expected: []portainer.TeamID{otherMappedTeam}},
+		{name: "auto-mapping disabled changes nothing", disabled: true, mappings: admins, defaultTeam: defaultTeam, claims: groups("users"), initial: []portainer.TeamID{mappedTeam}, expected: []portainer.TeamID{mappedTeam}},
+		{name: "empty claim name changes nothing", noClaimName: true, mappings: admins, defaultTeam: defaultTeam, claims: groups("users"), initial: []portainer.TeamID{mappedTeam}, expected: []portainer.TeamID{mappedTeam}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, dataStore := datastore.MustNewTestStore(t, true, false)
+
+			user := &portainer.User{Username: "user", Role: portainer.StandardUserRole}
+			require.NoError(t, dataStore.User().Create(user))
+
+			// The leader role shows that a kept membership is left untouched instead of being recreated
+			for _, teamID := range tt.initial {
+				require.NoError(t, dataStore.TeamMembership().Create(&portainer.TeamMembership{UserID: user.ID, TeamID: teamID, Role: portainer.TeamLeader}))
+			}
+
+			settings := &portainer.OAuthSettings{
+				OAuthAutoMapTeamMemberships: !tt.disabled,
+				DefaultTeamID:               tt.defaultTeam,
+				TeamMemberships: portainer.OAuthTeamMemberships{
+					OAuthClaimName:     "groups",
+					OAuthClaimMappings: tt.mappings,
+				},
+			}
+			if tt.noClaimName {
+				settings.TeamMemberships.OAuthClaimName = ""
+			}
+
+			handler := &Handler{DataStore: dataStore}
+			require.NoError(t, handler.syncUserTeamsWithOAuthClaims(user, tt.claims, settings))
+
+			memberships, err := dataStore.TeamMembership().TeamMembershipsByUserID(user.ID)
+			require.NoError(t, err)
+
+			teamIDs := make([]portainer.TeamID, 0, len(memberships))
+			for _, m := range memberships {
+				teamIDs = append(teamIDs, m.TeamID)
+
+				if slices.Contains(tt.initial, m.TeamID) {
+					require.Equal(t, portainer.TeamLeader, m.Role)
+				} else {
+					require.Equal(t, portainer.TeamMember, m.Role)
+				}
+			}
+			require.ElementsMatch(t, tt.expected, teamIDs)
+		})
+	}
 }
