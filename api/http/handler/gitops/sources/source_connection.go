@@ -24,6 +24,7 @@ import (
 // @summary Test the connection of a stored source
 // @description Tests connectivity for a GitOps source, applying optional overrides to the stored configuration.
 // @description The test ignores the name and interval fields. To send any other field, the user must be the owner of the source or an administrator. Other users can only test the stored settings.
+// @description To test another URL, or to turn off TLS verification, for a source that has a password, send the password again.
 // @description **Access policy**: authenticated
 // @tags gitops
 // @security ApiKeyAuth
@@ -33,7 +34,7 @@ import (
 // @param id path int true "Source identifier"
 // @param body body GitSourceUpdatePayload false "Optional changes to the stored settings, used only for this test. A field that is not sent keeps its stored value. Fields other than name and interval need write access to the source"
 // @success 200 {object} ConnectionTestResult "Connection test result"
-// @failure 400 "Invalid request payload"
+// @failure 400 "Invalid request payload, or the password must be sent again"
 // @failure 403 "Access denied, or the request changes settings and the user has no write access to the source"
 // @failure 404 "Source not found"
 // @failure 500 "Server error"
@@ -74,6 +75,8 @@ func (h *Handler) sourceTestConnection(w http.ResponseWriter, r *http.Request) *
 
 	if err := ApplyGitSourceChanges(src, payload); errors.Is(err, ErrNotGitSource) {
 		return httperror.BadRequest("Source is not a Git source", err)
+	} else if errors.Is(err, source.ErrPasswordRequired) {
+		return httperror.BadRequest("Enter the password again to change the URL or to skip TLS verification", err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to apply source changes", err)
 	}

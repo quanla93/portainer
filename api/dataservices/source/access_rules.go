@@ -14,6 +14,7 @@ var (
 	ErrInvalidUserContext  = errors.New("invalid user context")
 	ErrNotEnoughPermission = errors.New("not enough permissions to perform this action")
 	ErrDuplicateSource     = errors.New("a source with this URL, credentials and TLS setting already exists")
+	ErrPasswordRequired    = errors.New("enter the password again to change the URL or to skip TLS verification")
 )
 
 func validateUserContext(ctx UserContext) error {

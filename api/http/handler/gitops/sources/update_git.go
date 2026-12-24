@@ -54,6 +54,7 @@ func (payload *GitSourceUpdatePayload) Validate(_ *http.Request) error {
 // @summary Update a Git source
 // @description Updates an existing GitOps source backed by a Git repository.
 // @description Except to change the name, a user who is not an administrator must be the author of every stack and custom template that uses the source, with write access to the environments of the stacks.
+// @description To change the URL or turn off TLS verification of a source that has a password, send the password again.
 // @description **Access policy**: authenticated
 // @tags gitops
 // @security ApiKeyAuth
@@ -63,7 +64,7 @@ func (payload *GitSourceUpdatePayload) Validate(_ *http.Request) error {
 // @param id path int true "Source identifier"
 // @param body body GitSourceUpdatePayload true "Git source details"
 // @success 200 {object} portainer.Source
-// @failure 400 "Invalid request payload"
+// @failure 400 "Invalid request payload, or the password must be sent again"
 // @failure 403 "Access denied"
 // @failure 404 "Source not found"
 // @failure 409 "A source with this URL, credentials and TLS setting already exists"
@@ -116,6 +117,8 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 		return httperror.NotFound("Unable to find a source with the specified identifier", err)
 	} else if errors.Is(err, ErrNotGitSource) {
 		return httperror.BadRequest("Source is not a Git source", err)
+	} else if errors.Is(err, source.ErrPasswordRequired) {
+		return httperror.BadRequest("Enter the password again to change the URL or to skip TLS verification", err)
 	} else if errors.Is(err, source.ErrNotEnoughPermission) {
 		return httperror.Forbidden("Not enough permissions to update source", err)
 	} else if errors.Is(err, source.ErrDuplicateSource) {
@@ -137,14 +140,20 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 	return response.JSON(w, src)
 }
 
-// ApplyGitSourceChanges applies the payload changes to the source in place
+// ApplyGitSourceChanges applies the payload changes to the source in place. It returns
+// source.ErrPasswordRequired when the changes need the password again and the payload has none.
 func ApplyGitSourceChanges(src *portainer.Source, payload GitSourceUpdatePayload) error {
+	var stored gittypes.GitSource
+	if src != nil && src.Git != nil {
+		stored = *src.Git
+	}
+
 	if err := ApplyBaseGitSourceChanges(src, payload); err != nil {
 		return err
 	}
 
 	if payload.Authentication == nil {
-		return nil
+		return source.CheckStoredPasswordReuse(&stored, src.Git)
 	}
 
 	if *payload.Authentication == (GitAuthenticationUpdatePayload{}) {
@@ -154,7 +163,11 @@ func ApplyGitSourceChanges(src *portainer.Source, payload GitSourceUpdatePayload
 
 	src.Git.Authentication = ApplyAuthChanges(src.Git.Authentication, *payload.Authentication)
 
-	return nil
+	if payload.Authentication.Password != nil {
+		return nil
+	}
+
+	return source.CheckStoredPasswordReuse(&stored, src.Git)
 }
 
 // ApplyBaseGitSourceChanges applies the non-authentication field changes (name,

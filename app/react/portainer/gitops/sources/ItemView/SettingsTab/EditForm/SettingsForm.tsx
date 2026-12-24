@@ -15,7 +15,7 @@ import { EditConnectionDetailsWidget } from './EditConnectionDetailsWidget';
 import { EditAuthWidget } from './EditAuthWidget';
 import { EditPollingWidget } from './EditPollingWidget';
 import { TestConnectionWidget } from './TestConnectionWidget';
-import { SettingsFormValues, validationSchema } from './types';
+import { SettingsFormValues, getValidationSchema } from './types';
 import { buildUpdatePayload } from './payload';
 
 interface Props {
@@ -44,7 +44,7 @@ export function SettingsForm({ source, onCancel }: Props) {
     <Formik
       innerRef={formikRef}
       initialValues={initialValues}
-      validationSchema={validationSchema}
+      validationSchema={getValidationSchema(initialValues)}
       onSubmit={(values, { setSubmitting }) => {
         const payload = buildUpdatePayload(values, initialValues);
 

@@ -81,8 +81,8 @@ func (g *recordingGitService) ListRefs(_ context.Context, repositoryURL, usernam
 // of sources with stored credentials. A user who can only read a source (here through
 // a Public source they don't own) may test its stored configuration but cannot
 // override any of it, so the stored credentials never reach a URL or TLS setting the
-// caller chose. Users with write access (an administrator or the owner) keep the
-// stored credentials when overriding, the same as when they update the source
+// caller chose. Users with write access (an administrator or the owner) can override
+// the settings, and must send the password again to test another URL
 func TestSourceTestConnection_OverridesRequireWriteAccess(t *testing.T) {
 	t.Parallel()
 	_, store := datastore.MustNewTestStore(t, false, true)
@@ -189,9 +189,14 @@ func TestSourceTestConnection_OverridesRequireWriteAccess(t *testing.T) {
 	// a read-only user cannot disable TLS verification for the stored credentials
 	f(2, portainer.StandardUserRole, publicSrcID, &GitSourceUpdatePayload{TLSSkipVerify: new(true)}, http.StatusForbidden, "", nil)
 
-	// an administrator overriding the URL keeps the stored credentials
-	f(1, portainer.AdministratorRole, publicSrcID, &GitSourceUpdatePayload{URL: new(otherURL)}, http.StatusOK, otherURL, storedAuth)
+	// users with write access override the URL with the password sent again
+	withPassword := func(password string) *GitSourceUpdatePayload {
+		return &GitSourceUpdatePayload{URL: new(otherURL), Authentication: &GitAuthenticationUpdatePayload{Password: new(password)}}
+	}
+	f(1, portainer.AdministratorRole, publicSrcID, withPassword(storedAuth.Password), http.StatusOK, otherURL, storedAuth)
+	f(ownerID, portainer.StandardUserRole, ownedSrcID, withPassword(ownedAuth.Password), http.StatusOK, otherURL, ownedAuth)
 
-	// the owner overriding the URL keeps the stored credentials, which the settings form relies on
-	f(ownerID, portainer.StandardUserRole, ownedSrcID, &GitSourceUpdatePayload{URL: new(otherURL)}, http.StatusOK, otherURL, ownedAuth)
+	// without the password, nothing is sent
+	f(1, portainer.AdministratorRole, publicSrcID, &GitSourceUpdatePayload{URL: new(otherURL)}, http.StatusBadRequest, "", nil)
+	f(ownerID, portainer.StandardUserRole, ownedSrcID, &GitSourceUpdatePayload{URL: new(otherURL)}, http.StatusBadRequest, "", nil)
 }

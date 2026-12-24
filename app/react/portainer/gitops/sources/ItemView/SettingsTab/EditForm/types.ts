@@ -13,6 +13,22 @@ export interface SettingsFormValues {
   interval: string;
 }
 
+/**
+ * The stored password only stays valid for the stored URL. The server asks for it again when the
+ * URL changes or when TLS verification is turned off.
+ */
+export function isPasswordRequired(
+  values: SettingsFormValues,
+  initialValues: SettingsFormValues
+) {
+  return (
+    values.authEnabled &&
+    initialValues.authEnabled &&
+    (values.url !== initialValues.url ||
+      (values.tlsSkipVerify && !initialValues.tlsSkipVerify))
+  );
+}
+
 export const validationSchema = object({
   name: string().required('Name is required'),
   url: string().required('Repository URL is required'),
@@ -32,3 +48,14 @@ export const validationSchema = object({
       then: () => intervalValidation(),
     }),
 });
+
+export function getValidationSchema(initialValues: SettingsFormValues) {
+  return validationSchema.shape({
+    password: string().test(
+      'password-required',
+      'Enter the password again to change the URL or to skip TLS verification',
+      (password, { parent }) =>
+        !!password || !isPasswordRequired(parent, initialValues)
+    ),
+  });
+}

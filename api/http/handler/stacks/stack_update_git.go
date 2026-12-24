@@ -52,7 +52,7 @@ func (payload *stackGitUpdatePayload) Validate(r *http.Request) error {
 
 // @id StackUpdateGit
 // @summary Update a stack's Git configs
-// @description Update the Git settings in a stack, e.g., RepositoryReferenceName and AutoUpdate. When SourceID is set, URL/auth/TLS are taken from the referenced Source.
+// @description Update the Git settings in a stack, e.g., RepositoryReferenceName and AutoUpdate. When SourceID is set, URL/auth/TLS are taken from the referenced Source. To change the URL or turn off TLS verification while keeping authentication, send the password again.
 // @description **Access policy**: authenticated
 // @tags stacks
 // @security ApiKeyAuth
@@ -233,6 +233,10 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 			// When the existing stack is using the custom username/password and the password is not updated,
 			// the stack should keep using the saved username/password
 			if password == "" && gitConfig.Authentication != nil {
+				if err := checkStoredPasswordReuse(&usedConfig, gitConfig); err != nil {
+					return err
+				}
+
 				password = gitConfig.Authentication.Password
 			}
 

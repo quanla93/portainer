@@ -60,3 +60,29 @@ func SameGitConnection(a, b *gittypes.GitSource) bool {
 
 	return normalizedA.Equal(normalizedB)
 }
+
+// CheckStoredPasswordReuse returns ErrPasswordRequired when the password stored for a connection
+// would be used with another URL, or with TLS verification newly turned off. Callers skip the check
+// when the request supplies a password.
+func CheckStoredPasswordReuse(stored, updated *gittypes.GitSource) error {
+	if stored == nil || stored.Authentication == nil || stored.Authentication.Password == "" ||
+		updated == nil || updated.Authentication == nil {
+		return nil
+	}
+
+	if updated.TLSSkipVerify && !stored.TLSSkipVerify {
+		return ErrPasswordRequired
+	}
+
+	storedURL, err := gittypes.NormalizeURL(gittypes.SanitizeURL(stored.URL))
+	if err != nil {
+		return ErrPasswordRequired
+	}
+
+	updatedURL, err := gittypes.NormalizeURL(gittypes.SanitizeURL(updated.URL))
+	if err != nil || storedURL != updatedURL {
+		return ErrPasswordRequired
+	}
+
+	return nil
+}
