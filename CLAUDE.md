@@ -1,5 +1,7 @@
 # Portainer Community Edition
 
+> Delegation routing is defined globally in `~/.claude/CLAUDE.md` and applies here — Opus only dispatches and reviews; all execution (code, tests, config, docs) goes to `model=sonnet` (Terra).
+
 Open-source container management platform with full Docker and Kubernetes support.
 
 ## Project Structure
