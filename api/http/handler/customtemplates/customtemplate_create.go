@@ -55,11 +55,13 @@ func (handler *Handler) customTemplateCreate(w http.ResponseWriter, r *http.Requ
 
 		return createCustomTemplateTx(tx, customTemplate, securityContext)
 	})
-	if errors.Is(err, workflows.ErrSourceChanged) {
+	if err != nil {
 		if err := handler.FileService.RemoveDirectory(customTemplate.ProjectPath); err != nil {
-			log.Warn().Err(err).Msg("unable to remove git repository directory")
+			log.Warn().Err(err).Msg("unable to remove the custom template files")
 		}
+	}
 
+	if errors.Is(err, workflows.ErrSourceChanged) {
 		return httperror.Conflict("The source of the custom template changed during the creation", err)
 	}
 
@@ -348,6 +350,15 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 		return nil, nil, err
 	}
 
+	isValidProject := false
+	defer func() {
+		if !isValidProject {
+			if err := handler.FileService.RemoveDirectory(projectPath); err != nil {
+				log.Warn().Err(err).Msg("unable to remove git repository directory")
+			}
+		}
+	}()
+
 	commitHash, err := stackutils.DownloadGitRepository(context.TODO(), gitConfig, handler.GitService, getProjectPath)
 	if err != nil {
 		return nil, nil, err
@@ -378,22 +389,10 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 			Hash:     commitHash,
 		}},
 	}
-	isValidProject := true
-	defer func() {
-		if !isValidProject {
-			if err := handler.FileService.RemoveDirectory(projectPath); err != nil {
-				log.Warn().Err(err).Msg("unable to remove git repository directory")
-			}
-		}
-	}()
 
 	entryPath := filesystem.JoinPaths(projectPath, gitConfig.ConfigFilePath)
 
 	exists, err := handler.FileService.FileExists(entryPath)
-	if err != nil || !exists {
-		isValidProject = false
-	}
-
 	if err != nil {
 		return nil, nil, err
 	}
@@ -407,13 +406,13 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 
 	info, err := os.Lstat(entryPath)
 	if err != nil {
-		isValidProject = false
 		return nil, nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 { // entry is a symlink
-		isValidProject = false
 		return nil, nil, errors.New("Invalid Compose file, ensure that the Compose file is not a symbolic link")
 	}
+
+	isValidProject = true
 
 	return customTemplate, &gitConfig, nil
 }

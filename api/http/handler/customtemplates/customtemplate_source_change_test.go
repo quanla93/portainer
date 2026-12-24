@@ -17,7 +17,9 @@ import (
 
 type hookGitService struct {
 	portainer.GitService
-	onClone func()
+	onClone   func()
+	cloneErr  error
+	latestErr error
 }
 
 func (g *hookGitService) CloneRepository(_ context.Context, destination, _, _, _, _ string, _ bool) error {
@@ -29,11 +31,15 @@ func (g *hookGitService) CloneRepository(_ context.Context, destination, _, _, _
 		return err
 	}
 
-	return os.WriteFile(filesystem.JoinPaths(destination, filesystem.ComposeFileDefaultName), []byte("new"), 0o600)
+	if err := os.WriteFile(filesystem.JoinPaths(destination, filesystem.ComposeFileDefaultName), []byte("new"), 0o600); err != nil {
+		return err
+	}
+
+	return g.cloneErr
 }
 
 func (g *hookGitService) LatestCommitID(context.Context, string, string, string, string, bool) (string, error) {
-	return "hash", nil
+	return "hash", g.latestErr
 }
 
 func TestCustomTemplate_SourceChangedDuringClone(t *testing.T) {

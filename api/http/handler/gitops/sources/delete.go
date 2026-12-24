@@ -69,7 +69,13 @@ func (h *Handler) sourceDelete(w http.ResponseWriter, r *http.Request) *httperro
 				}
 
 				exists, err := workflows.ArtifactBackingExists(a,
-					tx.Stack().Exists,
+					func(stackID portainer.StackID) (bool, error) {
+						exists, err := tx.Stack().Exists(stackID)
+
+						// The workflow of a stack is stored before the stack itself, so a missing stack can be
+						// one that is being created. Administrators can still remove a leftover source.
+						return exists || !userContext.IsAdmin(), err
+					},
 					func(edgeStackID portainer.EdgeStackID) (bool, error) {
 						_, err := tx.EdgeStack().EdgeStack(edgeStackID)
 						if dataservices.IsErrObjectNotFound(err) {

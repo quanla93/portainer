@@ -203,7 +203,18 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		return httperror.InternalServerError("Unable to clone git repository directory", err)
 	}
 
-	defer clean()
+	restoreFiles := true
+	defer func() {
+		if restoreFiles {
+			if err := git.RestoreBackup(stack.ProjectPath); err != nil {
+				// Keep the backup: it is the only copy of the previous files
+				log.Warn().Err(err).Int("stack_id", int(stack.ID)).Msg("unable to restore the stack files")
+				return
+			}
+		}
+
+		clean()
+	}()
 
 	newHash, err := handler.GitService.LatestCommitID(context.TODO(), gitConfig.URL, gitConfig.ReferenceName, auth.Username, auth.Password, gitConfig.TLSSkipVerify)
 	if err != nil {
@@ -267,7 +278,7 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 
 		return workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig)
 	}); err != nil {
-		return redeploySourceError(stack, err)
+		return redeploySourceError(err)
 	}
 
 	stackutils.PrepareStackStatusForDeployment(stack)
@@ -278,7 +289,10 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 	}
 
 	if stack.Type == portainer.KubernetesStack {
-		// Inline deployment workflow for Kubernetes stacks
+		// Inline deployment workflow for Kubernetes stacks. The new files stay from here on, the
+		// cluster can already use them when an error is returned.
+		restoreFiles = false
+
 		if err := handler.deployKubernetesStackInline(deploymentConfig, stack, securityContext, gitConfig, sourceID, postDeploy); err != nil {
 			return err
 		}
@@ -306,10 +320,12 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 
 		return fillStackGitConfig(tx, userContext, stack)
 	}); errors.Is(err, workflows.ErrSourceChanged) {
-		return redeploySourceError(stack, err)
+		return redeploySourceError(err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", errors.Wrap(err, "failed to update the stack"))
 	}
+
+	restoreFiles = false
 
 	if deploymentConfig != nil {
 		go stackDeploy(handler.DataStore, stack.ID, deploymentConfig, postDeploy)
@@ -318,14 +334,9 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 	return response.JSON(w, stack)
 }
 
-// redeploySourceError puts back the previous stack files when the source changed before the deployment
-func redeploySourceError(stack *portainer.Stack, err error) *httperror.HandlerError {
+func redeploySourceError(err error) *httperror.HandlerError {
 	if !errors.Is(err, workflows.ErrSourceChanged) {
 		return httperror.InternalServerError("Unable to verify the source of the stack", err)
-	}
-
-	if err := git.RestoreBackup(stack.ProjectPath); err != nil {
-		log.Warn().Err(err).Int("stack_id", int(stack.ID)).Msg("unable to restore the stack files")
 	}
 
 	return httperror.Conflict("The source of the stack changed during the redeployment", err)

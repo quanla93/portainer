@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 
 	portainer "github.com/portainer/portainer/api"
@@ -190,6 +191,21 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 	var usedConfig *gittypes.RepoConfig
 
+	saved := false
+	restoreFiles := func() error { return nil }
+	cleanBackup := func() {}
+	defer func() {
+		if !saved {
+			if err := restoreFiles(); err != nil {
+				// Keep the backup: it is the only copy of the previous files
+				log.Warn().Err(err).Int("template_id", customTemplateID).Msg("unable to restore the custom template files")
+				return
+			}
+		}
+
+		cleanBackup()
+	}()
+
 	if payload.SourceID != 0 || payload.RepositoryURL != "" {
 		gitConfig, httpErr := sources.ResolveRepoConfig(handler.DataStore, userContext, sources.RepoConfigInput{
 			SourceID:                 payload.SourceID,
@@ -213,7 +229,7 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 			password = gitConfig.Authentication.Password
 		}
 
-		cleanBackup, err := git.CloneWithBackup(context.TODO(), handler.GitService, handler.FileService, git.CloneOptions{
+		clean, err := git.CloneWithBackup(context.TODO(), handler.GitService, handler.FileService, git.CloneOptions{
 			ProjectPath:   customTemplate.ProjectPath,
 			URL:           gitConfig.URL,
 			ReferenceName: gitConfig.ReferenceName,
@@ -225,7 +241,8 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 			return httperror.InternalServerError("Unable to clone git repository directory", err)
 		}
 
-		defer cleanBackup()
+		cleanBackup = clean
+		restoreFiles = func() error { return git.RestoreBackup(customTemplate.ProjectPath) }
 
 		commitHash, err := handler.GitService.LatestCommitID(
 			context.TODO(),
@@ -267,6 +284,17 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 	} else {
 		templateFolder := strconv.Itoa(customTemplateID)
+		entryPath := filesystem.JoinPaths(handler.FileService.GetCustomTemplateProjectPath(templateFolder), customTemplate.EntryPoint)
+
+		previousContent, err := os.ReadFile(entryPath)
+		if err == nil {
+			restoreFiles = func() error { return os.WriteFile(entryPath, previousContent, 0o600) }
+		} else if errors.Is(err, os.ErrNotExist) {
+			restoreFiles = func() error { return os.RemoveAll(entryPath) }
+		} else {
+			return httperror.InternalServerError("Unable to read the current custom template file", err)
+		}
+
 		projectPath, err := handler.FileService.StoreCustomTemplateFileFromBytes(templateFolder, customTemplate.EntryPoint, []byte(payload.FileContent))
 		if err != nil {
 			return httperror.InternalServerError("Unable to persist updated custom template file on disk", err)
@@ -292,11 +320,9 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 		return nil
 	})
-	if errors.Is(err, workflows.ErrSourceChanged) {
-		if err := git.RestoreBackup(customTemplate.ProjectPath); err != nil {
-			log.Warn().Err(err).Int("template_id", customTemplateID).Msg("unable to restore the custom template files")
-		}
+	saved = err == nil
 
+	if errors.Is(err, workflows.ErrSourceChanged) {
 		return httperror.Conflict("The source of the custom template changed during the update", err)
 	}
 

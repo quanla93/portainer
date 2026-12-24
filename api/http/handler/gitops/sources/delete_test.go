@@ -3,10 +3,12 @@ package sources
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
+	"github.com/portainer/portainer/api/dataservices/source"
 	"github.com/portainer/portainer/api/datastore"
 	gittypes "github.com/portainer/portainer/api/git/types"
 
@@ -108,6 +110,38 @@ func TestSourceDelete_OrphanedArtifactDoesNotBlock(t *testing.T) {
 	h.ServeHTTP(rr, buildDeleteReq(t, 1, int(srcID)))
 
 	require.Equal(t, http.StatusNoContent, rr.Code)
+}
+
+// TestSourceDelete_MissingStackBlocksOwner covers a stack that is being created: its workflow is
+// stored before the stack itself. Only administrators can delete the source in that state.
+func TestSourceDelete_MissingStackBlocksOwner(t *testing.T) {
+	t.Parallel()
+
+	_, store := datastore.MustNewTestStore(t, false, true)
+
+	owner := &portainer.User{ID: 2, Username: "owner", Role: portainer.StandardUserRole}
+	require.NoError(t, store.User().Create(owner))
+
+	src := &portainer.Source{Name: "source", Type: portainer.SourceTypeGit, Git: &gittypes.GitSource{URL: "http://github.com/org/repo"}}
+	require.NoError(t, store.Source().Create(source.NewUserContext(owner, nil), src))
+
+	wf := &portainer.Workflow{Artifacts: []portainer.Artifact{{StackID: 999, Files: []portainer.ArtifactFile{{SourceID: src.ID}}}}}
+	require.NoError(t, store.Workflow().Create(wf))
+
+	h := newTestHandler(t, store)
+	target := "/gitops/sources/" + strconv.Itoa(int(src.ID))
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, withRoleSecurityContext(httptest.NewRequest(http.MethodDelete, target, nil), owner.ID, owner.Role))
+	require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
+
+	exists, err := store.Source().Exists(adminUserContext, src.ID)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, buildDeleteReq(t, 1, int(src.ID)))
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
 }
 
 // TestSourceDelete_InUseByEdgeStack covers BE-13300: a workflow artifact backed by a live edge

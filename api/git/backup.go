@@ -63,7 +63,7 @@ func CloneWithBackup(ctx context.Context, gitService portainer.GitService, fileS
 		options.TLSSkipVerify,
 	); err != nil {
 		cleanUp = false
-		if err := filesystem.MoveDirectory(backupProjectPath, options.ProjectPath, false); err != nil {
+		if err := filesystem.MoveDirectory(backupProjectPath, options.ProjectPath, true); err != nil {
 			log.Warn().Err(err).Msg("failed restoring backup folder")
 		}
 

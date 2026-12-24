@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
@@ -25,8 +26,9 @@ const changedSourceURL = "https://github.com/org/other"
 
 type hookGitService struct {
 	portainer.GitService
-	onClone  func()
-	onLatest func()
+	onClone   func()
+	onLatest  func()
+	latestErr error
 }
 
 func (g *hookGitService) CloneRepository(_ context.Context, destination, _, _, _, _ string, _ bool) error {
@@ -46,7 +48,7 @@ func (g *hookGitService) LatestCommitID(context.Context, string, string, string,
 		g.onLatest()
 	}
 
-	return "new-hash", nil
+	return "new-hash", g.latestErr
 }
 
 type hookKubernetesDeployer struct {
@@ -158,6 +160,124 @@ func TestStackGitRedeploy_SourceChangedDuringKubernetesDeployment(t *testing.T) 
 	require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
 
 	requireSourceChangeKept(t, h, stack, src.ID)
+	requireStackFiles(t, stack, "new: content\n")
+}
+
+var errCommit = errors.New("commit failed")
+
+// failingCommitStore runs write transactions but never commits them
+type failingCommitStore struct {
+	dataservices.DataStore
+}
+
+func (s failingCommitStore) UpdateTx(fn func(dataservices.DataStoreTx) error) error {
+	return s.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+
+		return errCommit
+	})
+}
+
+// requireStackFiles checks the content of the stack file and that no backup is left
+func requireStackFiles(t *testing.T, stack *portainer.Stack, want string) {
+	t.Helper()
+
+	content, err := os.ReadFile(filesystem.JoinPaths(stack.ProjectPath, "stack.yml"))
+	require.NoError(t, err)
+	require.Equal(t, want, string(content))
+	require.NoDirExists(t, stack.ProjectPath+"-old")
+}
+
+func TestStackGitRedeploy_FilesRestoredOnErrorBeforeDeployment(t *testing.T) {
+	t.Parallel()
+
+	const unsupportedType = portainer.StackType(99)
+
+	for _, tc := range []struct {
+		name      string
+		stackType portainer.StackType
+		prepare   func(t *testing.T, h *Handler, gitService *hookGitService)
+		want      int
+	}{
+		{name: "latest commit", stackType: portainer.DockerComposeStack, want: http.StatusInternalServerError, prepare: func(_ *testing.T, _ *Handler, gitService *hookGitService) {
+			gitService.latestErr = errors.New("unreachable")
+		}},
+		{name: "missing user", stackType: portainer.DockerComposeStack, want: http.StatusBadRequest, prepare: func(t *testing.T, h *Handler, gitService *hookGitService) {
+			gitService.onLatest = func() { require.NoError(t, h.DataStore.User().Delete(1)) }
+		}},
+		{name: "deployment config", stackType: unsupportedType, want: http.StatusInternalServerError},
+		{name: "save, Compose", stackType: portainer.DockerComposeStack, want: http.StatusInternalServerError, prepare: func(_ *testing.T, h *Handler, _ *hookGitService) {
+			h.DataStore = failingCommitStore{h.DataStore}
+		}},
+		{name: "save, Swarm", stackType: portainer.DockerSwarmStack, want: http.StatusInternalServerError, prepare: func(_ *testing.T, h *Handler, _ *hookGitService) {
+			h.DataStore = failingCommitStore{h.DataStore}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h, stack, _, _ := newSourceChangeTest(t, tc.stackType)
+			gitService := &hookGitService{}
+			h.GitService = gitService
+			h.StackDeployer = &stubStackDeployer{}
+			if tc.prepare != nil {
+				tc.prepare(t, h, gitService)
+			}
+
+			rr := serveAsAdmin(h, http.MethodPut, "/stacks/1/git/redeploy?endpointId=1", "{}")
+			require.Equal(t, tc.want, rr.Code, rr.Body.String())
+
+			requireStackFiles(t, stack, "old: content\n")
+		})
+	}
+}
+
+func TestStackGitRedeploy_FilesKeptAfterDeployment(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Kubernetes", func(t *testing.T) {
+		t.Parallel()
+
+		h, stack, _, _ := newSourceChangeTest(t, portainer.KubernetesStack)
+		h.GitService = &hookGitService{}
+		h.KubernetesDeployer = &hookKubernetesDeployer{onDeploy: func() {}}
+
+		rr := serveAsAdmin(h, http.MethodPut, "/stacks/1/git/redeploy?endpointId=1", "{}")
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		requireStackFiles(t, stack, "new: content\n")
+	})
+
+	t.Run("Kubernetes, not saved", func(t *testing.T) {
+		t.Parallel()
+
+		h, stack, _, _ := newSourceChangeTest(t, portainer.KubernetesStack)
+		h.GitService = &hookGitService{}
+		h.KubernetesDeployer = &hookKubernetesDeployer{onDeploy: func() {}}
+		h.DataStore = failingCommitStore{h.DataStore}
+
+		rr := serveAsAdmin(h, http.MethodPut, "/stacks/1/git/redeploy?endpointId=1", "{}")
+		require.Equal(t, http.StatusInternalServerError, rr.Code, rr.Body.String())
+		requireStackFiles(t, stack, "new: content\n")
+	})
+
+	t.Run("Compose", func(t *testing.T) {
+		t.Parallel()
+
+		h, stack, _, _ := newSourceChangeTest(t, portainer.DockerComposeStack)
+		h.GitService = &hookGitService{}
+		h.StackDeployer = &stubStackDeployer{}
+
+		rr := serveAsAdmin(h, http.MethodPut, "/stacks/1/git/redeploy?endpointId=1", "{}")
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		require.Eventually(t, func() bool {
+			stored, err := h.DataStore.Stack().Read(stack.ID)
+			return err == nil && stored.Status == portainer.StackStatusActive
+		}, 10*time.Second, 10*time.Millisecond)
+		requireStackFiles(t, stack, "new: content\n")
+	})
 }
 
 func TestStackUpdateGit_SourceChangedDuringUpdate(t *testing.T) {
