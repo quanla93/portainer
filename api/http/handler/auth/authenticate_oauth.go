@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 
@@ -119,12 +120,14 @@ func (handler *Handler) validateOAuth(w http.ResponseWriter, r *http.Request) *h
 	}
 
 	if err := handler.syncUserTeamsWithOAuthClaims(user, claims, &settings.OAuthSettings); err != nil {
-		log.Warn().Err(err).Msg("unable to automatically sync user teams with oauth")
+		return httperror.InternalServerError("Unable to synchronize the teams of the user with the OAuth claims", err)
 	}
 
 	return handler.writeToken(w, r, user, false, settings.ForceSecureCookies)
 }
 
+// syncUserTeamsWithOAuthClaims aligns the mapped teams of the user with the claims. It fails when the current
+// teams cannot be read or a team cannot be removed, because the user would keep access they no longer have.
 func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claims map[string]any, settings *portainer.OAuthSettings) error {
 	if !settings.OAuthAutoMapTeamMemberships {
 		return nil
@@ -157,7 +160,7 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 
 	userMemberships, err := handler.DataStore.TeamMembership().TeamMembershipsByUserID(user.ID)
 	if err != nil {
-		return err
+		return fmt.Errorf("unable to retrieve the team memberships of the user: %w", err)
 	}
 
 	assignedTeams := make(map[portainer.TeamID]portainer.TeamMembershipID)
@@ -193,9 +196,8 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 		teamID := mapping.Team
 		if _, shouldBeIn := shouldBeInTeams[teamID]; !shouldBeIn {
 			if membershipID, exists := assignedTeams[teamID]; exists {
-				err := handler.DataStore.TeamMembership().Delete(membershipID)
-				if err != nil {
-					log.Warn().Err(err).Msg("unable to remove user team membership")
+				if err := handler.DataStore.TeamMembership().Delete(membershipID); err != nil {
+					return fmt.Errorf("unable to remove the user from team %d: %w", teamID, err)
 				}
 			}
 		}

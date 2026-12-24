@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	portainer "github.com/portainer/portainer/api"
+	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/datastore"
 	"github.com/portainer/portainer/api/jwt"
 
@@ -17,10 +19,11 @@ import (
 
 type stubOAuthService struct {
 	username string
+	claims   map[string]any
 }
 
 func (s stubOAuthService) Authenticate(ctx context.Context, code string, configuration *portainer.OAuthSettings) (string, map[string]any, error) {
-	return s.username, nil, nil
+	return s.username, s.claims, nil
 }
 
 func TestValidateOAuth_UsernameMatching(t *testing.T) {
@@ -181,6 +184,116 @@ func TestSyncUserTeamsWithOAuthClaims(t *testing.T) {
 				}
 			}
 			require.ElementsMatch(t, tt.expected, teamIDs)
+		})
+	}
+}
+
+type failingMembershipStore struct {
+	dataservices.DataStore
+	service failingMembershipService
+}
+
+func (s failingMembershipStore) TeamMembership() dataservices.TeamMembershipService {
+	s.service.TeamMembershipService = s.DataStore.TeamMembership()
+
+	return s.service
+}
+
+type failingMembershipService struct {
+	dataservices.TeamMembershipService
+	readErr, createErr, deleteErr error
+}
+
+func (s failingMembershipService) TeamMembershipsByUserID(userID portainer.UserID) ([]portainer.TeamMembership, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+
+	return s.TeamMembershipService.TeamMembershipsByUserID(userID)
+}
+
+func (s failingMembershipService) Create(membership *portainer.TeamMembership) error {
+	if s.createErr != nil {
+		return s.createErr
+	}
+
+	return s.TeamMembershipService.Create(membership)
+}
+
+func (s failingMembershipService) Delete(id portainer.TeamMembershipID) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+
+	return s.TeamMembershipService.Delete(id)
+}
+
+func TestValidateOAuth_TeamSyncFailure(t *testing.T) {
+	t.Parallel()
+
+	const (
+		removedTeam portainer.TeamID = 1
+		addedTeam   portainer.TeamID = 2
+	)
+
+	syncErr := errors.New("database error")
+
+	for _, tc := range []struct {
+		name    string
+		service failingMembershipService
+		wantErr bool
+	}{
+		{name: "no failure"},
+		{name: "a team cannot be removed", service: failingMembershipService{deleteErr: syncErr}, wantErr: true},
+		{name: "the teams cannot be read", service: failingMembershipService{readErr: syncErr}, wantErr: true},
+		{name: "a team cannot be added", service: failingMembershipService{createErr: syncErr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, dataStore := datastore.MustNewTestStore(t, true, false)
+
+			settings, err := dataStore.Settings().Settings()
+			require.NoError(t, err)
+			settings.AuthenticationMethod = portainer.AuthenticationOAuth
+			settings.OAuthSettings.OAuthAutoMapTeamMemberships = true
+			settings.OAuthSettings.TeamMemberships = portainer.OAuthTeamMemberships{
+				OAuthClaimName: "groups",
+				OAuthClaimMappings: []portainer.OAuthClaimMapping{
+					{ClaimValRegex: "admins", Team: removedTeam},
+					{ClaimValRegex: "users", Team: addedTeam},
+				},
+			}
+			require.NoError(t, dataStore.Settings().UpdateSettings(settings))
+
+			user := &portainer.User{Username: "user", Role: portainer.StandardUserRole}
+			require.NoError(t, dataStore.User().Create(user))
+			require.NoError(t, dataStore.TeamMembership().Create(&portainer.TeamMembership{UserID: user.ID, TeamID: removedTeam, Role: portainer.TeamMember}))
+
+			jwtService, err := jwt.NewService("1h", dataStore)
+			require.NoError(t, err)
+
+			handler := &Handler{
+				DataStore:    failingMembershipStore{DataStore: dataStore, service: tc.service},
+				OAuthService: stubOAuthService{username: user.Username, claims: map[string]any{"groups": []any{"users"}}},
+				JWTService:   jwtService,
+			}
+
+			rr := httptest.NewRecorder()
+			handlerErr := handler.validateOAuth(rr, httptest.NewRequest(http.MethodPost, "/auth/oauth/validate", strings.NewReader(`{"Code":"code"}`)))
+
+			if tc.wantErr {
+				require.NotNil(t, handlerErr)
+				require.Equal(t, http.StatusInternalServerError, handlerErr.StatusCode)
+				require.ErrorIs(t, handlerErr.Err, syncErr)
+				require.Empty(t, rr.Header().Values("Set-Cookie"))
+				require.Empty(t, rr.Body.String())
+
+				return
+			}
+
+			require.Nil(t, handlerErr)
+			require.Contains(t, rr.Body.String(), "jwt")
 		})
 	}
 }
