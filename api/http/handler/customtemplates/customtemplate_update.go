@@ -21,6 +21,8 @@ import (
 	"github.com/portainer/portainer/pkg/libhttp/request"
 	"github.com/portainer/portainer/pkg/libhttp/response"
 	"github.com/portainer/portainer/pkg/validate"
+
+	"github.com/rs/zerolog/log"
 )
 
 type customTemplateUpdatePayload struct {
@@ -127,6 +129,7 @@ func (payload *customTemplateUpdatePayload) Validate(r *http.Request) error {
 // @failure 400 "Invalid request"
 // @failure 403 "Permission denied to access template"
 // @failure 404 "Template not found"
+// @failure 409 "The source changed during the update"
 // @failure 500 "Server error"
 // @router /custom_templates/{id} [put]
 func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -185,6 +188,8 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 	userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 
+	var usedConfig *gittypes.RepoConfig
+
 	if payload.SourceID != 0 || payload.RepositoryURL != "" {
 		gitConfig, httpErr := sources.ResolveRepoConfig(handler.DataStore, userContext, sources.RepoConfigInput{
 			SourceID:                 payload.SourceID,
@@ -199,6 +204,8 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 		if httpErr != nil {
 			return httpErr
 		}
+
+		usedConfig = &gitConfig
 
 		var username, password string
 		if gitConfig.Authentication != nil {
@@ -270,6 +277,12 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 	}
 
 	err = handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		if usedConfig != nil {
+			if err := workflows.CheckSourceUnchanged(tx, userContext, customTemplate.Artifact.Files[0].SourceID, usedConfig); err != nil {
+				return err
+			}
+		}
+
 		if err := tx.CustomTemplate().Update(customTemplate.ID, customTemplate); err != nil {
 			return httperror.InternalServerError("Unable to persist custom template changes inside the database", err)
 		}
@@ -279,6 +292,13 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 		return nil
 	})
+	if errors.Is(err, workflows.ErrSourceChanged) {
+		if err := git.RestoreBackup(customTemplate.ProjectPath); err != nil {
+			log.Warn().Err(err).Int("template_id", customTemplateID).Msg("unable to restore the custom template files")
+		}
+
+		return httperror.Conflict("The source of the custom template changed during the update", err)
+	}
 
 	return response.TxResponse(w, customTemplate, err)
 }

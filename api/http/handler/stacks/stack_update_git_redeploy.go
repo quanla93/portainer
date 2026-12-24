@@ -262,6 +262,14 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if err := handler.DataStore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+
+		return workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig)
+	}); err != nil {
+		return redeploySourceError(stack, err)
+	}
+
 	stackutils.PrepareStackStatusForDeployment(stack)
 
 	deploymentConfig, httpErr := handler.deployStack(r, stack, payload.RepullImageAndRedeploy, endpoint)
@@ -280,10 +288,14 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 
 	// Async deployment workflow for Swarm and Compose stacks
 	if err := handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+		if err := workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig); err != nil {
+			return err
+		}
+
 		if err := tx.Stack().Update(stack.ID, stack); err != nil {
 			return err
 		}
-		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); err != nil {
 			return err
 		}
@@ -293,7 +305,9 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		}
 
 		return fillStackGitConfig(tx, userContext, stack)
-	}); err != nil {
+	}); errors.Is(err, workflows.ErrSourceChanged) {
+		return redeploySourceError(stack, err)
+	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", errors.Wrap(err, "failed to update the stack"))
 	}
 
@@ -302,6 +316,19 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 	}
 
 	return response.JSON(w, stack)
+}
+
+// redeploySourceError puts back the previous stack files when the source changed before the deployment
+func redeploySourceError(stack *portainer.Stack, err error) *httperror.HandlerError {
+	if !errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.InternalServerError("Unable to verify the source of the stack", err)
+	}
+
+	if err := git.RestoreBackup(stack.ProjectPath); err != nil {
+		log.Warn().Err(err).Int("stack_id", int(stack.ID)).Msg("unable to restore the stack files")
+	}
+
+	return httperror.Conflict("The source of the stack changed during the redeployment", err)
 }
 
 // deployStack builds the deployment config without deploying; the caller deploys it (sync for
@@ -380,12 +407,16 @@ func (handler *Handler) deployKubernetesStackInline(deploymentConfiger deploymen
 	}
 
 	if err := handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+		if err := workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig); err != nil {
+			return err
+		}
+
 		stackutils.UpdateStackStatusFromDeploymentResult(stack, nil)
 		if err := tx.Stack().Update(stack.ID, stack); err != nil {
 			return err
 		}
 
-		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); err != nil {
 			return err
 		}
@@ -395,7 +426,9 @@ func (handler *Handler) deployKubernetesStackInline(deploymentConfiger deploymen
 		}
 
 		return fillStackGitConfig(tx, userContext, stack)
-	}); err != nil {
+	}); errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The stack was deployed, but its source changed during the deployment", err)
+	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", errors.Wrap(err, "failed to update the stack"))
 	}
 

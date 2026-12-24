@@ -12,6 +12,7 @@ import (
 	gittypes "github.com/portainer/portainer/api/git/types"
 	"github.com/portainer/portainer/api/git/update"
 	"github.com/portainer/portainer/api/gitops/sources"
+	"github.com/portainer/portainer/api/gitops/workflows"
 	httperrors "github.com/portainer/portainer/api/http/errors"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/stacks/stackutils"
@@ -65,6 +66,7 @@ func (payload *stackGitUpdatePayload) Validate(r *http.Request) error {
 // @failure 400 "Invalid request"
 // @failure 403 "Permission denied"
 // @failure 404 "Not found"
+// @failure 409 "Conflict"
 // @failure 500 "Server error"
 // @router /stacks/{id}/git [post]
 func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -184,6 +186,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		}
 	}
 
+	usedConfig := *gitConfig
+
 	// Update gitConfig based on payload; the updated config is saved to Source (not stack.GitConfig).
 	gitConfig.ReferenceName = payload.RepositoryReferenceName
 	if payload.ConfigFilePath != "" {
@@ -215,6 +219,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		if src.Git == nil {
 			return httperror.BadRequest("Source has no git configuration", errors.New("source has no git config"))
 		}
+
+		usedConfig = *workflows.MergeSourceAndFile(src, nil)
 	} else {
 		gitConfig.TLSSkipVerify = payload.TLSSkipVerify
 		if payload.RepositoryURL != "" {
@@ -263,6 +269,10 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 
 		uc := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 
+		if err := workflows.CheckSourceUnchanged(tx, uc, effectiveSourceID, &usedConfig); err != nil {
+			return err
+		}
+
 		if err := saveStackGitConfig(tx, uc, stack.WorkflowID, stack.ID, sourceID, payload.SourceID, gitConfig); err != nil {
 			return err
 		}
@@ -273,6 +283,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		return err
 	}); errors.Is(err, source.ErrNotEnoughPermission) {
 		return httperror.Forbidden("Not enough permissions to update the source of the stack", err)
+	} else if errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The source of the stack changed during the update", err)
 	} else if errors.Is(err, source.ErrDuplicateSource) {
 		return httperror.Conflict("A source with this URL, credentials and TLS setting already exists", err)
 	} else if err != nil {

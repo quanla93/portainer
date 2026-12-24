@@ -44,3 +44,19 @@ func normalizeGitSource(src *portainer.Source) (*normalizedGitSource, error) {
 		tlsSkipVerify: src.Git.TLSSkipVerify,
 	}, nil
 }
+
+// SameGitConnection reports whether both configurations reach the same repository with the same
+// credentials and TLS setting
+func SameGitConnection(a, b *gittypes.GitSource) bool {
+	normalizedA, err := normalizeGitSource(&portainer.Source{Type: portainer.SourceTypeGit, Git: a})
+	if err != nil {
+		return false
+	}
+
+	normalizedB, err := normalizeGitSource(&portainer.Source{Type: portainer.SourceTypeGit, Git: b})
+	if err != nil {
+		return false
+	}
+
+	return normalizedA.Equal(normalizedB)
+}

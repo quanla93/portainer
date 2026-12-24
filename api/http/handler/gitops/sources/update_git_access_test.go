@@ -33,15 +33,16 @@ func TestGitSourceUpdate_RequiresAccessToEveryConsumer(t *testing.T) {
 	role := func(id portainer.RoleID) *portainer.RoleID { return &id }
 
 	for _, tc := range []struct {
-		name              string
-		role              *portainer.RoleID
-		stacks            []portainer.Stack
-		edgeStack         bool
-		template          portainer.UserID
-		danglingArtifacts bool
-		payload           string
-		asAdmin           bool
-		want              int
+		name             string
+		role             *portainer.RoleID
+		stacks           []portainer.Stack
+		edgeStack        bool
+		template         portainer.UserID
+		missingStack     bool
+		missingEdgeStack bool
+		payload          string
+		asAdmin          bool
+		want             int
 	}{
 		{name: "no consumer", want: http.StatusOK},
 		{name: "own stack, standard role", role: role(3), stacks: []portainer.Stack{{CreatedBy: "owner"}}, want: http.StatusOK},
@@ -56,7 +57,8 @@ func TestGitSourceUpdate_RequiresAccessToEveryConsumer(t *testing.T) {
 		{name: "own stack and administrator stack", role: role(3), stacks: []portainer.Stack{{CreatedBy: "owner"}, {CreatedBy: "admin"}}, want: http.StatusForbidden},
 		{name: "stack without a known author", role: role(3), stacks: []portainer.Stack{{CreatedBy: "deleted"}}, want: http.StatusForbidden},
 		{name: "edge stack", role: role(3), edgeStack: true, want: http.StatusForbidden},
-		{name: "deleted stack and edge stack", role: role(3), danglingArtifacts: true, want: http.StatusOK},
+		{name: "stack being created", role: role(3), missingStack: true, want: http.StatusForbidden},
+		{name: "deleted edge stack", role: role(3), missingEdgeStack: true, want: http.StatusOK},
 		{name: "own custom template", template: ownerID, want: http.StatusOK},
 		{name: "custom template of another user", template: otherID, want: http.StatusForbidden},
 		{name: "name only", stacks: []portainer.Stack{{CreatedBy: "admin"}}, payload: `{"name":"renamed"}`, want: http.StatusOK},
@@ -105,8 +107,12 @@ func TestGitSourceUpdate_RequiresAccessToEveryConsumer(t *testing.T) {
 					wf.Artifacts = append(wf.Artifacts, portainer.Artifact{EdgeStackID: 1, Files: files})
 				}
 
-				if tc.danglingArtifacts {
-					wf.Artifacts = append(wf.Artifacts, portainer.Artifact{StackID: 50, Files: files}, portainer.Artifact{EdgeStackID: 50, Files: files})
+				if tc.missingStack {
+					wf.Artifacts = append(wf.Artifacts, portainer.Artifact{StackID: 50, Files: files})
+				}
+
+				if tc.missingEdgeStack {
+					wf.Artifacts = append(wf.Artifacts, portainer.Artifact{EdgeStackID: 50, Files: files})
 				}
 
 				require.NoError(t, tx.Workflow().Create(wf))

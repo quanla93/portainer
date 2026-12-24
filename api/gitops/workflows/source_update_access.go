@@ -2,17 +2,50 @@ package workflows
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/dataservices/source"
+	gittypes "github.com/portainer/portainer/api/git/types"
 	"github.com/portainer/portainer/api/http/security"
+	"github.com/portainer/portainer/pkg/fips"
 )
 
 // ErrSourceSharedWithOthers is returned when a user updates a source that is also used by something they cannot change
 var ErrSourceSharedWithOthers = fmt.Errorf("the source is used by a stack or a custom template that you cannot change: %w", source.ErrNotEnoughPermission)
+
+// ErrSourceChanged is returned when a source no longer has the settings that were used to fetch its content
+var ErrSourceChanged = errors.New("the source was changed or deleted during the operation, try again")
+
+// CheckSourceUnchanged verifies that the source still has the URL, credentials and TLS setting of used.
+// Call it in the transaction that stores a reference to a source whose content was fetched before.
+func CheckSourceUnchanged(tx gitSourceStore, userContext source.UserContext, sourceID portainer.SourceID, used *gittypes.RepoConfig) error {
+	src, err := tx.Source().Read(userContext, sourceID)
+	if dataservices.IsErrObjectNotFound(err) {
+		return ErrSourceChanged
+	} else if err != nil {
+		return fmt.Errorf("failed to read source %d: %w", sourceID, err)
+	}
+
+	if src.Git == nil {
+		return ErrSourceChanged
+	}
+
+	usedSource := &gittypes.GitSource{URL: used.URL, Authentication: used.Authentication, TLSSkipVerify: used.TLSSkipVerify}
+	if usedSource.TLSSkipVerify != src.Git.TLSSkipVerify && !fips.CanTLSSkipVerify() {
+		// The setting has no effect in FIPS mode
+		usedSource.TLSSkipVerify = src.Git.TLSSkipVerify
+	}
+
+	if !source.SameGitConnection(usedSource, src.Git) {
+		return ErrSourceChanged
+	}
+
+	return nil
+}
 
 // CheckSourceUpdateAccess verifies that the user can change everything that uses the source, because
 // a source update applies to all of it. Administrators always can. The artifacts matched by skip,
@@ -74,7 +107,8 @@ func checkArtifactUpdateAccess(tx dataservices.DataStoreTx, userContext source.U
 
 	stack, err := tx.Stack().Read(a.StackID)
 	if tx.IsErrObjectNotFound(err) {
-		return nil
+		// The stack is being created: its workflow is stored before the stack itself
+		return ErrSourceSharedWithOthers
 	} else if err != nil {
 		return fmt.Errorf("failed to read stack %d: %w", a.StackID, err)
 	}
