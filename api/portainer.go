@@ -11,6 +11,7 @@ import (
 	gittypes "github.com/portainer/portainer/api/git/types"
 	models "github.com/portainer/portainer/api/http/models/kubernetes"
 	"github.com/portainer/portainer/api/roar"
+	"github.com/portainer/portainer/pkg/agentsign"
 	"github.com/portainer/portainer/pkg/featureflags"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 
@@ -328,6 +329,8 @@ type (
 		AdditionalFiles []string `json:"AdditionalFiles,omitempty"`
 		// SourceID is the Source used for deploying the stack
 		SourceID SourceID `json:"SourceID,omitempty"`
+		// HelmConfig is the Helm configuration used for deploying the stack
+		HelmConfig *HelmConfig `json:"HelmConfig,omitempty"`
 	}
 
 	// EdgeStack represents an edge stack
@@ -442,10 +445,15 @@ type (
 		// EE only feature
 		RollbackTo *int `json:"RollbackTo,omitempty"`
 		Version    int  `json:"Version,omitempty"`
+		// UpdaterPhase is the step the updater reported, only set for agent update edge stacks
+		UpdaterPhase UpdaterPhase `json:"UpdaterPhase,omitempty"`
 	}
 
 	// EdgeStackStatusType represents an edge stack status type
 	EdgeStackStatusType int
+
+	// UpdaterPhase is a step of an agent update, as reported by the updater
+	UpdaterPhase string
 
 	// Environment(Endpoint) represents a Docker environment(endpoint) with all the info required
 	// to connect to it
@@ -1835,6 +1843,7 @@ type (
 		EncodedPublicKey() string
 		PEMHeaders() (string, string)
 		CreateSignature(message string) (string, error)
+		SignRequest(r *http.Request, body []byte, reason agentsign.Reason) error
 	}
 
 	// DockerSnapshotter represents a service used to create Docker environment(endpoint) snapshots
@@ -2033,7 +2042,7 @@ type (
 		GetNamespaces() (map[string]K8sNamespaceInfo, error)
 		CombineNamespaceWithResourceQuota(namespace K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
 		DeleteNamespace(namespaceName string) (*corev1.Namespace, error)
-		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
+		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, resourceQuotas *[]corev1.ResourceQuota, w http.ResponseWriter) *httperror.HandlerError
 		ConvertNamespaceMapToSlice(namespaces map[string]K8sNamespaceInfo) []K8sNamespaceInfo
 
 		// NodeLimits
@@ -2207,7 +2216,7 @@ const UnscopedToken = 0
 
 const (
 	// APIVersion is the version number of the Portainer API
-	APIVersion = "2.45.3"
+	APIVersion = "2.45.6"
 	// Support annotation for the API version ("STS" for Short-Term Support or "LTS" for Long-Term Support)
 	APIVersionSupport = "LTS"
 	// Edition is what this edition of Portainer is called
@@ -2299,7 +2308,7 @@ const (
 )
 
 // List of supported features
-var SupportedFeatureFlags = []featureflags.Feature{"hsts", "csp"}
+var SupportedFeatureFlags = []featureflags.Feature{"hsts"}
 
 const (
 	_ AuthenticationMethod = iota
@@ -2342,6 +2351,19 @@ const (
 	EdgeStackDeploymentCompose EdgeStackDeploymentType = iota
 	// EdgeStackDeploymentKubernetes represent an edge stack deployed using a kubernetes manifest file
 	EdgeStackDeploymentKubernetes
+)
+
+const (
+	// UpdaterPhaseStarted means the updater has started
+	UpdaterPhaseStarted UpdaterPhase = "started"
+	// UpdaterPhasePulling means the updater is pulling the new agent image
+	UpdaterPhasePulling UpdaterPhase = "pulling"
+	// UpdaterPhaseSucceeded means the updater has replaced the agent
+	UpdaterPhaseSucceeded UpdaterPhase = "succeeded"
+	// UpdaterPhaseFailed means the updater has failed, with the reason in the status error
+	UpdaterPhaseFailed UpdaterPhase = "failed"
+	// UpdaterPhaseAlreadyInProgress means another updater is already running the same update
+	UpdaterPhaseAlreadyInProgress UpdaterPhase = "already_in_progress"
 )
 
 const (

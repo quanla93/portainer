@@ -1,3 +1,5 @@
+import { useState } from 'react';
+
 import {
   PortainerTeamAccessPolicies,
   PortainerUserAccessPolicies,
@@ -23,6 +25,8 @@ export function AccessTab() {
     useGroupAccesses(group);
   const createMutation = useUpdateGroupAccessMutation();
   const datatableMutation = useUpdateGroupAccessMutation();
+  // remounting the datatable after a save drops its pending role edits, so they can't be sent again later
+  const [datatableKey, setDatatableKey] = useState(0);
 
   return (
     <>
@@ -35,6 +39,7 @@ export function AccessTab() {
         />
       </div>
       <AccessDatatable
+        key={datatableKey}
         tableKey="access_group"
         dataset={authorizedUsersAndTeams}
         onRemove={handleRemove}
@@ -70,7 +75,8 @@ export function AccessTab() {
       datatableMutation,
       [...updatedUsers, ...updatedTeams],
       'set',
-      'Access successfully updated'
+      'Access successfully updated',
+      resetDatatable
     );
   }
 
@@ -79,8 +85,13 @@ export function AccessTab() {
       datatableMutation,
       accesses,
       'delete',
-      'Access successfully removed'
+      'Access successfully removed',
+      resetDatatable
     );
+  }
+
+  function resetDatatable() {
+    setDatatableKey((key) => key + 1);
   }
 
   function updatePolicies(

@@ -63,7 +63,7 @@ func (payload *GitSourceCreatePayload) Validate(_ *http.Request) error {
 // @success 201 {object} portainer.Source
 // @failure 400 "Invalid request payload"
 // @failure 403 "Access denied"
-// @failure 409 "A source with this URL and credentials already exists"
+// @failure 409 "A source with this URL, credentials and TLS setting already exists"
 // @failure 500 "Server error"
 // @router /gitops/sources/git [post]
 func (h *Handler) gitSourceCreate(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -88,7 +88,7 @@ func (h *Handler) gitSourceCreate(w http.ResponseWriter, r *http.Request) *httpe
 	if err := h.dataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
 		return tx.Source().Create(userContext, src)
 	}); errors.Is(err, source.ErrDuplicateSource) {
-		return httperror.Conflict("A source with this URL and credentials already exists", err)
+		return httperror.Conflict("A source with this URL, credentials and TLS setting already exists", err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to create source", err)
 	}

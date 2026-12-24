@@ -60,6 +60,13 @@ export type BuildRuntimeInfo = {
   Env?: Array<string>;
 };
 
+export type ContainersRecreatePayload = {
+  /**
+   * PullImage if true will pull the image
+   */
+  PullImage?: boolean;
+};
+
 export type ContainersContainerGpusResponse = {
   gpus?: string;
 };
@@ -2447,6 +2454,10 @@ export type PortainerEdgeStackDeploymentStatus = {
   RollbackTo?: number;
   Time?: number;
   Type?: PortainerEdgeStackStatusType;
+  /**
+   * UpdaterPhase is the step the updater reported, only set for agent update edge stacks
+   */
+  UpdaterPhase?: PortainerUpdaterPhase;
   Version?: number;
 };
 
@@ -3600,6 +3611,10 @@ export type PortainerStackDeploymentInfo = {
    */
   FileVersion?: number;
   /**
+   * HelmConfig is the Helm configuration used for deploying the stack
+   */
+  HelmConfig?: PortainerHelmConfig;
+  /**
    * ReferenceName is the git reference (branch/tag) used for deploying the stack
    */
   ReferenceName?: string;
@@ -3977,6 +3992,32 @@ export type PortainerTemplateVolume = {
    */
   readonly?: boolean;
 };
+
+export const PortainerUpdaterPhase = {
+  /**
+   * UpdaterPhaseStarted
+   */
+  UPDATER_PHASE_STARTED: 'started',
+  /**
+   * UpdaterPhasePulling
+   */
+  UPDATER_PHASE_PULLING: 'pulling',
+  /**
+   * UpdaterPhaseSucceeded
+   */
+  UPDATER_PHASE_SUCCEEDED: 'succeeded',
+  /**
+   * UpdaterPhaseFailed
+   */
+  UPDATER_PHASE_FAILED: 'failed',
+  /**
+   * UpdaterPhaseAlreadyInProgress
+   */
+  UPDATER_PHASE_ALREADY_IN_PROGRESS: 'already_in_progress',
+} as const;
+
+export type PortainerUpdaterPhase =
+  (typeof PortainerUpdaterPhase)[keyof typeof PortainerUpdaterPhase];
 
 export type PortainerUser = {
   /**
@@ -13689,6 +13730,10 @@ export type CustomTemplateGitFetchErrors = {
    */
   400: unknown;
   /**
+   * Access denied to resource
+   */
+  403: unknown;
+  /**
    * Custom template not found
    */
   404: unknown;
@@ -13839,9 +13884,9 @@ export type DockerContainerGpusInspectData = {
      */
     environmentId: number;
     /**
-     * Container identifier
+     * Container identifier (full ID, short ID or name)
      */
-    containerId: number;
+    containerId: string;
   };
   query?: never;
   url: '/docker/{environmentId}/containers/{containerId}/gpus';
@@ -13852,6 +13897,10 @@ export type DockerContainerGpusInspectErrors = {
    * Bad request
    */
   400: unknown;
+  /**
+   * Permission denied to access the container
+   */
+  403: unknown;
   /**
    * Environment or container not found
    */
@@ -13871,6 +13920,51 @@ export type DockerContainerGpusInspectResponses = {
 
 export type DockerContainerGpusInspectResponse =
   DockerContainerGpusInspectResponses[keyof DockerContainerGpusInspectResponses];
+
+export type DockerContainerRecreateData = {
+  /**
+   * Recreate options
+   */
+  body?: ContainersRecreatePayload;
+  path: {
+    /**
+     * Environment identifier
+     */
+    environmentId: number;
+    /**
+     * Container identifier (full ID, short ID or name)
+     */
+    containerId: string;
+  };
+  query?: never;
+  url: '/docker/{environmentId}/containers/{containerId}/recreate';
+};
+
+export type DockerContainerRecreateErrors = {
+  /**
+   * Invalid request
+   */
+  400: unknown;
+  /**
+   * Permission denied to recreate the container
+   */
+  403: unknown;
+  /**
+   * Environment or container not found
+   */
+  404: unknown;
+  /**
+   * Server error
+   */
+  500: unknown;
+};
+
+export type DockerContainerRecreateResponses = {
+  /**
+   * Success
+   */
+  200: unknown;
+};
 
 export type DockerDashboardData = {
   body?: never;
@@ -15705,7 +15799,7 @@ export type EndpointForceUpdateServiceErrors = {
    */
   403: unknown;
   /**
-   * endpoint not found
+   * endpoint not found, or service not found or not accessible
    */
   404: unknown;
   /**
@@ -16086,6 +16180,14 @@ export type EndpointRegistriesListData = {
 };
 
 export type EndpointRegistriesListErrors = {
+  /**
+   * Access denied to the environment or namespace
+   */
+  403: unknown;
+  /**
+   * Environment not found
+   */
+  404: unknown;
   /**
    * Server error
    */
@@ -16657,7 +16759,7 @@ export type GitOpsSourcesUpdateAccessResponse =
 
 export type GitOpsSourcesTestByIdData = {
   /**
-   * Optional connection overrides; omitted fields fall back to stored values
+   * Optional changes to the stored settings, used only for this test. A field that is not sent keeps its stored value. Fields other than name and interval need write access to the source
    */
   body?: SourcesGitSourceUpdatePayload;
   path: {
@@ -16676,7 +16778,7 @@ export type GitOpsSourcesTestByIdErrors = {
    */
   400: unknown;
   /**
-   * Access denied
+   * Access denied, or the request changes settings and the user has no write access to the source
    */
   403: unknown;
   /**
@@ -22400,6 +22502,10 @@ export type RegistryPingErrors = {
    */
   400: unknown;
   /**
+   * Permission denied
+   */
+  403: unknown;
+  /**
    * Server error
    */
   500: unknown;
@@ -22874,11 +22980,11 @@ export type StackUpdateData = {
      */
     id: number;
   };
-  query: {
+  query?: {
     /**
-     * Environment identifier
+     * Environment(endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
-    endpointId: number;
+    endpointId?: number;
   };
   url: '/stacks/{id}';
 };
@@ -23028,7 +23134,7 @@ export type StackUpdateGitData = {
   };
   query?: {
     /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
+     * Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
     endpointId?: number;
   };
@@ -23077,7 +23183,7 @@ export type StackGitRedeployData = {
   };
   query?: {
     /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
+     * Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
     endpointId?: number;
   };
@@ -23128,12 +23234,7 @@ export type StackMigrateData = {
      */
     id: number;
   };
-  query?: {
-    /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
-     */
-    endpointId?: number;
-  };
+  query?: never;
   url: '/stacks/{id}/migrate';
 };
 
@@ -23180,7 +23281,7 @@ export type StackStartData = {
   };
   query: {
     /**
-     * Environment identifier
+     * Environment(Endpoint) identifier the stack belongs to
      */
     endpointId: number;
   };
@@ -23229,7 +23330,7 @@ export type StackStopData = {
   };
   query: {
     /**
-     * Environment identifier
+     * Environment(Endpoint) identifier the stack belongs to
      */
     endpointId: number;
   };
@@ -24238,6 +24339,10 @@ export type TeamUpdateErrors = {
    */
   404: unknown;
   /**
+   * A team with the same name already exists
+   */
+  409: unknown;
+  /**
    * Server error
    */
   500: unknown;
@@ -24581,6 +24686,10 @@ export type UserDeleteErrors = {
    */
   404: unknown;
   /**
+   * User is the last administrator
+   */
+  409: unknown;
+  /**
    * Server error
    */
   500: unknown;
@@ -24665,7 +24774,7 @@ export type UserUpdateErrors = {
    */
   404: unknown;
   /**
-   * Username already exist
+   * Username already exist or the user is the last administrator
    */
   409: unknown;
   /**
@@ -25393,6 +25502,14 @@ export type GetWebsocketExecErrors = {
    * Bad Request
    */
   400: unknown;
+  /**
+   * Forbidden
+   */
+  403: unknown;
+  /**
+   * Not Found
+   */
+  404: unknown;
   /**
    * Conflict
    */

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 
@@ -119,12 +120,14 @@ func (handler *Handler) validateOAuth(w http.ResponseWriter, r *http.Request) *h
 	}
 
 	if err := handler.syncUserTeamsWithOAuthClaims(user, claims, &settings.OAuthSettings); err != nil {
-		log.Warn().Err(err).Msg("unable to automatically sync user teams with oauth")
+		return httperror.InternalServerError("Unable to synchronize the teams of the user with the OAuth claims", err)
 	}
 
 	return handler.writeToken(w, r, user, false, settings.ForceSecureCookies)
 }
 
+// syncUserTeamsWithOAuthClaims aligns the mapped teams of the user with the claims. It fails when the current
+// teams cannot be read or a team cannot be removed, because the user would keep access they no longer have.
 func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claims map[string]any, settings *portainer.OAuthSettings) error {
 	if !settings.OAuthAutoMapTeamMemberships {
 		return nil
@@ -137,9 +140,10 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 
 	claimValue, ok := claims[claimName]
 	if !ok {
-		return nil
+		log.Warn().Str("claim", claimName).Int("user_id", int(user.ID)).Msg("oauth team membership claim is missing, treating the user as having no groups")
 	}
 
+	// A missing, empty or unsupported claim means that the user has no groups, so the mapped teams are still revoked below
 	var claimGroups []string
 	switch v := claimValue.(type) {
 	case string:
@@ -154,13 +158,9 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 		claimGroups = v
 	}
 
-	if len(claimGroups) == 0 {
-		return nil
-	}
-
 	userMemberships, err := handler.DataStore.TeamMembership().TeamMembershipsByUserID(user.ID)
 	if err != nil {
-		return err
+		return fmt.Errorf("unable to retrieve the team memberships of the user: %w", err)
 	}
 
 	assignedTeams := make(map[portainer.TeamID]portainer.TeamMembershipID)
@@ -169,34 +169,35 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 	}
 
 	shouldBeInTeams := make(map[portainer.TeamID]bool)
-	matchedAnyRule := false
 
 	for _, mapping := range settings.TeamMemberships.OAuthClaimMappings {
 		if mapping.ClaimValRegex == "" || mapping.Team == 0 {
 			continue
 		}
 
-		re, err := regexp.Compile(mapping.ClaimValRegex)
+		re, err := compileClaimValueRegex(mapping.ClaimValRegex)
 		if err != nil {
 			log.Warn().Err(err).Str("regex", mapping.ClaimValRegex).Msg("failed to compile oauth claim value regex")
 			continue
 		}
 
 		for _, group := range claimGroups {
-			if re.MatchString(group) {
+			if group != "" && re.MatchString(group) {
 				shouldBeInTeams[mapping.Team] = true
-				matchedAnyRule = true
 			}
 		}
+	}
+
+	if len(shouldBeInTeams) == 0 && settings.DefaultTeamID != 0 {
+		shouldBeInTeams[settings.DefaultTeamID] = true
 	}
 
 	for _, mapping := range settings.TeamMemberships.OAuthClaimMappings {
 		teamID := mapping.Team
 		if _, shouldBeIn := shouldBeInTeams[teamID]; !shouldBeIn {
 			if membershipID, exists := assignedTeams[teamID]; exists {
-				err := handler.DataStore.TeamMembership().Delete(membershipID)
-				if err != nil {
-					log.Warn().Err(err).Msg("unable to remove user team membership")
+				if err := handler.DataStore.TeamMembership().Delete(membershipID); err != nil {
+					return fmt.Errorf("unable to remove the user from team %d: %w", teamID, err)
 				}
 			}
 		}
@@ -216,19 +217,16 @@ func (handler *Handler) syncUserTeamsWithOAuthClaims(user *portainer.User, claim
 		}
 	}
 
-	if !matchedAnyRule && settings.DefaultTeamID != 0 {
-		if _, exists := assignedTeams[settings.DefaultTeamID]; !exists {
-			membership := &portainer.TeamMembership{
-				UserID: user.ID,
-				TeamID: settings.DefaultTeamID,
-				Role:   portainer.TeamMember,
-			}
-			err := handler.DataStore.TeamMembership().Create(membership)
-			if err != nil {
-				log.Warn().Err(err).Msg("unable to add user to default team")
-			}
-		}
+	return nil
+}
+
+// compileClaimValueRegex compiles a claim mapping regex so that it only matches a whole claim value.
+func compileClaimValueRegex(pattern string) (*regexp.Regexp, error) {
+	// Compile the pattern on its own first: one with unbalanced parentheses, such as "a)|(b",
+	// is invalid but would become valid, and escape the anchors, once wrapped
+	if _, err := regexp.Compile(pattern); err != nil {
+		return nil, err
 	}
 
-	return nil
+	return regexp.Compile("^(?:" + pattern + ")$")
 }

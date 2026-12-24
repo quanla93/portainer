@@ -3,6 +3,7 @@ package roles
 import (
 	"net/http"
 
+	"github.com/portainer/portainer/pkg/authorization"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 	"github.com/portainer/portainer/pkg/libhttp/response"
 )
@@ -19,10 +20,5 @@ import (
 // @failure 500 "Server error"
 // @router /roles [get]
 func (handler *Handler) roleList(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
-	roles, err := handler.DataStore.Role().ReadAll()
-	if err != nil {
-		return httperror.InternalServerError("Unable to retrieve authorization sets from the database", err)
-	}
-
-	return response.JSON(w, roles)
+	return response.JSON(w, authorization.BuiltInRoles())
 }

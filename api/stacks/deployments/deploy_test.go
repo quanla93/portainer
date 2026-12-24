@@ -331,7 +331,7 @@ func Test_redeployWhenChangedSecondStage_FailsWhenGitSourceHasNoGitConfig(t *tes
 	err = store.Stack().Create(stack)
 	require.NoError(t, err, "failed to create a test stack")
 
-	err = redeployWhenChangedSecondStage(t.Context(), stack, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), admin, endpoint)
+	err = redeployWhenChangedSecondStage(t.Context(), stack, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), nil, admin, endpoint)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "has a git source with no git configuration")
 }
@@ -400,6 +400,57 @@ func Test_redeployWhenChanged_KubernetesStack(t *testing.T) {
 
 	err := RedeployWhenChanged(t.Context(), stackID, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), nil)
 	require.NoError(t, err)
+}
+
+func Test_redeployWhenChanged_InactiveStack(t *testing.T) {
+	t.Parallel()
+
+	store, stackID := setupRedeployStore(t, portainer.DockerComposeStack, 10)
+
+	err := store.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		stack, err := tx.Stack().Read(stackID)
+		if err != nil {
+			return err
+		}
+
+		stack.Status = portainer.StackStatusInactive
+		stack.AutoUpdate = &portainer.AutoUpdateSettings{Webhook: "webhook-id"}
+
+		return tx.Stack().Update(stackID, stack)
+	})
+	require.NoError(t, err)
+
+	stackStatus := func() (portainer.StackStatus, error) {
+		var stack *portainer.Stack
+		err := store.ViewTx(func(tx dataservices.DataStoreTx) error {
+			var err error
+			stack, err = tx.Stack().Read(stackID)
+
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+
+		return stack.Status, nil
+	}
+
+	// Polling skips inactive stacks even when they have a webhook
+	err = RedeployWhenChanged(t.Context(), stackID, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), nil)
+	require.NoError(t, err)
+
+	status, err := stackStatus()
+	require.NoError(t, err)
+	require.Equal(t, portainer.StackStatusInactive, status)
+
+	// Webhooks redeploy inactive stacks in the background
+	err = RedeployWhenChangedFromWebhook(t.Context(), stackID, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), nil)
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status, err := stackStatus()
+		require.NoError(c, err)
+		assert.Equal(c, portainer.StackStatusActive, status)
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 type failingDeployer struct {
@@ -647,15 +698,15 @@ func Test_ValidateStackForUser_BindMountBlockedForNonAdmin(t *testing.T) {
 	admin := &portainer.User{ID: 1, Role: portainer.AdministratorRole}
 
 	// A non-admin author is refused
-	err = ValidateStackForUser(stack, endpoint, user, noopDeployer{}, fileService)
+	err = ValidateStackForUser(t.Context(), stack, endpoint, user, nil, noopDeployer{}, fileService)
 	require.ErrorContains(t, err, "bind-mount disabled for non administrator users")
 
 	// An admin author is not validated
-	err = ValidateStackForUser(stack, endpoint, admin, noopDeployer{}, fileService)
+	err = ValidateStackForUser(t.Context(), stack, endpoint, admin, nil, noopDeployer{}, fileService)
 	require.NoError(t, err)
 
 	// Without a file service a non-admin fails closed
-	err = ValidateStackForUser(stack, endpoint, user, noopDeployer{}, nil)
+	err = ValidateStackForUser(t.Context(), stack, endpoint, user, nil, noopDeployer{}, nil)
 	require.Error(t, err)
 }
 
@@ -742,6 +793,6 @@ func Test_ValidateStackForUser_DockerClientCreationFails(t *testing.T) {
 	user := &portainer.User{ID: 2, Role: portainer.StandardUserRole}
 
 	// A failure to create the Docker client must fail closed
-	err = ValidateStackForUser(stack, endpoint, user, factoryDeployer{}, fileService)
+	err = ValidateStackForUser(t.Context(), stack, endpoint, user, nil, factoryDeployer{}, fileService)
 	require.ErrorContains(t, err, "environment not supported")
 }

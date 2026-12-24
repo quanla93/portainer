@@ -73,11 +73,6 @@ func (handler *Handler) userEffectiveAccess(w http.ResponseWriter, r *http.Reque
 			return httperror.InternalServerError("Unable to retrieve environment groups from the database", err)
 		}
 
-		roles, err := tx.Role().ReadAll()
-		if err != nil {
-			return httperror.InternalServerError("Unable to retrieve roles from the database", err)
-		}
-
 		teams, err := tx.Team().ReadAll()
 		if err != nil {
 			return httperror.InternalServerError("Unable to retrieve teams from the database", err)
@@ -101,13 +96,9 @@ func (handler *Handler) userEffectiveAccess(w http.ResponseWriter, r *http.Reque
 		for i := range endpoints {
 			endpoint := &endpoints[i]
 
-			access := authorization.ResolveUserEndpointAccess(authorization.ResolverInput{
-				User:            user,
-				Endpoint:        endpoint,
-				EndpointGroup:   groupsByID[endpoint.GroupID],
-				Roles:           roles,
-				UserMemberships: memberships,
-			})
+			group := groupsByID[endpoint.GroupID]
+
+			access := authorization.ResolveEffectiveAccess(user.ID, endpoint, &group, memberships)
 			if access == nil {
 				continue
 			}

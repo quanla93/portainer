@@ -2,6 +2,38 @@
 
 This file tracks changes specific to the `quanla93/portainer` CE fork. Upstream Portainer release notes remain authoritative for changes not listed here.
 
+## 2.45.6-ce-r2.1
+
+### Changes
+
+- Integrated the upstream Portainer `2.45.6` source tag. See the [official Portainer 2.45.6 release notes](https://github.com/portainer/portainer/releases/tag/2.45.6) for upstream changes.
+- Environment roles are now enforced by the server. Users with the helpdesk or read-only role, or with an unknown role ID, can only read on the environments where they hold that role. Changes, container and pod consoles, and container exports are refused with HTTP 403 on the Docker, Kubernetes and Azure proxies, stacks, websockets and Helm.
+- Environment administrator has the same access as standard user. Helpdesk is read-only on the resources assigned to the user. Portainer administrators are not affected.
+- Changing the URL, credentials or polling interval of a git source now requires access to everything that uses it. Users who are not administrators must be the author of every stack and custom template that uses the source, with write access to the environments of those stacks. Renaming a source is not affected.
+- Changing the URL of a git source, or turning off its TLS verification, now requires the password again when the source has one. The same applies to the connection test and to the git settings of stacks, for administrators too. Otherwise the request is refused with HTTP 400.
+- A stack only shares an existing git source when the URL, credentials and TLS setting all match. Sources that differ only by the TLS setting are kept apart.
+- Automatic updates, from polling or a webhook, are skipped for stacks whose author has a restricted role on the environment. The running stack is left as it is and the server logs a warning.
+- The server logs a warning at startup when existing access policies use a restricted role.
+
+### Fixes
+
+- OAuth team mapping rules must match the whole claim value, and mapped teams are removed when the claim is missing or empty.
+- Creating or updating a stack or custom template fails with HTTP 409 when its git source changes in the meantime. A source also counts as used while a stack is being created from it.
+- The settings API no longer returns the S3 secret access key or the backup encryption password.
+- Roles chosen on the environment access page are now saved, and the roles list and effective access views show the correct role names.
+
+### Upgrade notes
+
+- Users with role 2 (helpdesk), role 4 (read-only) or an unknown role ID lose write access. Review the access policies of environments and environment groups before upgrading.
+- Policies saved from the environment access page were stored without a role. They keep the same access as standard user until you reassign them; open the page and choose a role for each user and team.
+- OAuth mapping rules now match the whole value. Replace a partial rule such as `admins` with `.*admins`.
+- Automatic updates stop for stacks whose author, the last user who changed the stack, has role 2, role 4 or an unknown role ID. To resume them, a user with write access must save or redeploy the stack. Removing the author's access to the environment entirely does not stop automatic updates; only a restricted role does.
+- Scripts that change the URL or turn off TLS verification of a git source or stack must send the password in the same request.
+- Users who share a git source with other users can no longer change it. Ask an administrator, or use a separate source.
+- A missing or empty OAuth claim removes the user from mapped teams at the next login. Check that your provider sends the claim.
+- Users must log in again after the upgrade.
+- Upgrade Portainer agents to `2.45.5` or later.
+
 ## 2.45.3-ce-r2.3
 
 ### Fixes

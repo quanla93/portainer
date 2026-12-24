@@ -58,7 +58,7 @@ func (payload *stackGitRedeployPayload) Validate(r *http.Request) error {
 // @accept json
 // @produce json
 // @param id path int true "Stack identifier"
-// @param endpointId query int false "Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack."
+// @param endpointId query int false "Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded."
 // @param body body stackGitRedeployPayload true "Git configs for pull and redeploy of a stack. **StackName** may only be populated for Kuberenetes stacks, and if specified with a blank string, it will be set to blank"
 // @success 200 {object} portainer.Stack "Success"
 // @failure 400 "Invalid request"
@@ -78,6 +78,14 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		return httperror.InternalServerError("Unable to retrieve info from request context", err)
 	}
 
+	// This is a work-around for stacks created before Portainer version 1.18.0
+	// The EndpointID property is not set on these stacks. The optional EndpointID query parameter
+	// can be used to associate a valid environment(endpoint) identifier to the stack.
+	endpointID, err := request.RetrieveNumericQueryParameter(r, "endpointId", true)
+	if err != nil {
+		return httperror.BadRequest("Invalid query parameter: endpointId", err)
+	}
+
 	var stack *portainer.Stack
 	var gitConfig *gittypes.RepoConfig
 	var sourceID portainer.SourceID
@@ -88,6 +96,12 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		} else if err != nil {
 			return httperror.InternalServerError("Unable to find a stack with the specified identifier inside the database", err)
 		}
+
+		resolvedEndpointID, httpErr := resolveStackEndpointID(securityContext, stack, portainer.EndpointID(endpointID))
+		if httpErr != nil {
+			return httpErr
+		}
+		stack.EndpointID = resolvedEndpointID
 
 		if stack.WorkflowID == 0 {
 			return httperror.BadRequest("Stack is not created from git", errors.New("stack has no git workflow"))
@@ -108,17 +122,6 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		return nil
 	}); err != nil {
 		return response.TxErrorResponse(err)
-	}
-
-	// TODO: this is a work-around for stacks created with Portainer version >= 1.17.1
-	// The EndpointID property is not available for these stacks, this API environment(endpoint)
-	// can use the optional EndpointID query parameter to associate a valid environment(endpoint) identifier to the stack.
-	endpointID, err := request.RetrieveNumericQueryParameter(r, "endpointId", true)
-	if err != nil {
-		return httperror.BadRequest("Invalid query parameter: endpointId", err)
-	}
-	if endpointID != int(stack.EndpointID) {
-		stack.EndpointID = portainer.EndpointID(endpointID)
 	}
 
 	endpoint, err := handler.DataStore.Endpoint().Endpoint(stack.EndpointID)
@@ -200,7 +203,18 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		return httperror.InternalServerError("Unable to clone git repository directory", err)
 	}
 
-	defer clean()
+	restoreFiles := true
+	defer func() {
+		if restoreFiles {
+			if err := git.RestoreBackup(stack.ProjectPath); err != nil {
+				// Keep the backup: it is the only copy of the previous files
+				log.Warn().Err(err).Int("stack_id", int(stack.ID)).Msg("unable to restore the stack files")
+				return
+			}
+		}
+
+		clean()
+	}()
 
 	newHash, err := handler.GitService.LatestCommitID(context.TODO(), gitConfig.URL, gitConfig.ReferenceName, auth.Username, auth.Password, gitConfig.TLSSkipVerify)
 	if err != nil {
@@ -259,6 +273,14 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if err := handler.DataStore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+
+		return workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig)
+	}); err != nil {
+		return redeploySourceError(err)
+	}
+
 	stackutils.PrepareStackStatusForDeployment(stack)
 
 	deploymentConfig, httpErr := handler.deployStack(r, stack, payload.RepullImageAndRedeploy, endpoint)
@@ -267,7 +289,10 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 	}
 
 	if stack.Type == portainer.KubernetesStack {
-		// Inline deployment workflow for Kubernetes stacks
+		// Inline deployment workflow for Kubernetes stacks. The new files stay from here on, the
+		// cluster can already use them when an error is returned.
+		restoreFiles = false
+
 		if err := handler.deployKubernetesStackInline(deploymentConfig, stack, securityContext, gitConfig, sourceID, postDeploy); err != nil {
 			return err
 		}
@@ -277,10 +302,14 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 
 	// Async deployment workflow for Swarm and Compose stacks
 	if err := handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+		if err := workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig); err != nil {
+			return err
+		}
+
 		if err := tx.Stack().Update(stack.ID, stack); err != nil {
 			return err
 		}
-		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); err != nil {
 			return err
 		}
@@ -290,15 +319,27 @@ func (handler *Handler) stackGitRedeploy(w http.ResponseWriter, r *http.Request)
 		}
 
 		return fillStackGitConfig(tx, userContext, stack)
-	}); err != nil {
+	}); errors.Is(err, workflows.ErrSourceChanged) {
+		return redeploySourceError(err)
+	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", errors.Wrap(err, "failed to update the stack"))
 	}
+
+	restoreFiles = false
 
 	if deploymentConfig != nil {
 		go stackDeploy(handler.DataStore, stack.ID, deploymentConfig, postDeploy)
 	}
 
 	return response.JSON(w, stack)
+}
+
+func redeploySourceError(err error) *httperror.HandlerError {
+	if !errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.InternalServerError("Unable to verify the source of the stack", err)
+	}
+
+	return httperror.Conflict("The source of the stack changed during the redeployment", err)
 }
 
 // deployStack builds the deployment config without deploying; the caller deploys it (sync for
@@ -377,12 +418,16 @@ func (handler *Handler) deployKubernetesStackInline(deploymentConfiger deploymen
 	}
 
 	if err := handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+		if err := workflows.CheckSourceUnchanged(tx, userContext, sourceID, gitConfig); err != nil {
+			return err
+		}
+
 		stackutils.UpdateStackStatusFromDeploymentResult(stack, nil)
 		if err := tx.Stack().Update(stack.ID, stack); err != nil {
 			return err
 		}
 
-		userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); err != nil {
 			return err
 		}
@@ -392,7 +437,9 @@ func (handler *Handler) deployKubernetesStackInline(deploymentConfiger deploymen
 		}
 
 		return fillStackGitConfig(tx, userContext, stack)
-	}); err != nil {
+	}); errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The stack was deployed, but its source changed during the deployment", err)
+	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", errors.Wrap(err, "failed to update the stack"))
 	}
 

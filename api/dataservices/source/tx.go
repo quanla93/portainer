@@ -164,11 +164,11 @@ func (service ServiceTx) Delete(context UserContext, ID portainer.SourceID) erro
 	return service.base.Delete(ID)
 }
 
-// FindOrCreateGitSource returns an existing Source whose URL and authentication match cfg,
+// FindOrCreateGitSource returns an existing Source whose URL, authentication and TLS setting match src,
 // or creates a new one. Only URL, authentication, and TLSSkipVerify are stored on the Source;
 // per-stack fields (ReferenceName, ConfigFilePath, ConfigHash) belong in the Artifact.
 // The function auto adds the user to an existing source if the user doesn't have access but provided a valid full
-// config (URL+Auth)
+// config (URL+Auth+TLS)
 func (service ServiceTx) FindOrCreateGitSource(context UserContext, src *portainer.Source) (*portainer.Source, error) {
 	if err := validateUserContext(context); err != nil {
 		return nil, err
@@ -201,7 +201,7 @@ func (service ServiceTx) FindOrCreateGitSource(context UserContext, src *portain
 		}
 
 		// give user access to the first source if he doesn't have access
-		// to any of the sources that have the same url+auth
+		// to any of the sources that have the same url+auth+tls
 		if !slices.Contains(existing[0].UserAccesses, context.ID()) {
 			existing[0].UserAccesses = append(existing[0].UserAccesses, context.ID())
 		}

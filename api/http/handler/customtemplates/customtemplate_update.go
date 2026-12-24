@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 
 	portainer "github.com/portainer/portainer/api"
@@ -21,6 +22,8 @@ import (
 	"github.com/portainer/portainer/pkg/libhttp/request"
 	"github.com/portainer/portainer/pkg/libhttp/response"
 	"github.com/portainer/portainer/pkg/validate"
+
+	"github.com/rs/zerolog/log"
 )
 
 type customTemplateUpdatePayload struct {
@@ -127,6 +130,7 @@ func (payload *customTemplateUpdatePayload) Validate(r *http.Request) error {
 // @failure 400 "Invalid request"
 // @failure 403 "Permission denied to access template"
 // @failure 404 "Template not found"
+// @failure 409 "The source changed during the update"
 // @failure 500 "Server error"
 // @router /custom_templates/{id} [put]
 func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -185,6 +189,23 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 	userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 
+	var usedConfig *gittypes.RepoConfig
+
+	saved := false
+	restoreFiles := func() error { return nil }
+	cleanBackup := func() {}
+	defer func() {
+		if !saved {
+			if err := restoreFiles(); err != nil {
+				// Keep the backup: it is the only copy of the previous files
+				log.Warn().Err(err).Int("template_id", customTemplateID).Msg("unable to restore the custom template files")
+				return
+			}
+		}
+
+		cleanBackup()
+	}()
+
 	if payload.SourceID != 0 || payload.RepositoryURL != "" {
 		gitConfig, httpErr := sources.ResolveRepoConfig(handler.DataStore, userContext, sources.RepoConfigInput{
 			SourceID:                 payload.SourceID,
@@ -200,13 +221,15 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 			return httpErr
 		}
 
+		usedConfig = &gitConfig
+
 		var username, password string
 		if gitConfig.Authentication != nil {
 			username = gitConfig.Authentication.Username
 			password = gitConfig.Authentication.Password
 		}
 
-		cleanBackup, err := git.CloneWithBackup(context.TODO(), handler.GitService, handler.FileService, git.CloneOptions{
+		clean, err := git.CloneWithBackup(context.TODO(), handler.GitService, handler.FileService, git.CloneOptions{
 			ProjectPath:   customTemplate.ProjectPath,
 			URL:           gitConfig.URL,
 			ReferenceName: gitConfig.ReferenceName,
@@ -218,7 +241,8 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 			return httperror.InternalServerError("Unable to clone git repository directory", err)
 		}
 
-		defer cleanBackup()
+		cleanBackup = clean
+		restoreFiles = func() error { return git.RestoreBackup(customTemplate.ProjectPath) }
 
 		commitHash, err := handler.GitService.LatestCommitID(
 			context.TODO(),
@@ -260,6 +284,17 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 	} else {
 		templateFolder := strconv.Itoa(customTemplateID)
+		entryPath := filesystem.JoinPaths(handler.FileService.GetCustomTemplateProjectPath(templateFolder), customTemplate.EntryPoint)
+
+		previousContent, err := os.ReadFile(entryPath)
+		if err == nil {
+			restoreFiles = func() error { return os.WriteFile(entryPath, previousContent, 0o600) }
+		} else if errors.Is(err, os.ErrNotExist) {
+			restoreFiles = func() error { return os.RemoveAll(entryPath) }
+		} else {
+			return httperror.InternalServerError("Unable to read the current custom template file", err)
+		}
+
 		projectPath, err := handler.FileService.StoreCustomTemplateFileFromBytes(templateFolder, customTemplate.EntryPoint, []byte(payload.FileContent))
 		if err != nil {
 			return httperror.InternalServerError("Unable to persist updated custom template file on disk", err)
@@ -270,6 +305,12 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 	}
 
 	err = handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		if usedConfig != nil {
+			if err := workflows.CheckSourceUnchanged(tx, userContext, customTemplate.Artifact.Files[0].SourceID, usedConfig); err != nil {
+				return err
+			}
+		}
+
 		if err := tx.CustomTemplate().Update(customTemplate.ID, customTemplate); err != nil {
 			return httperror.InternalServerError("Unable to persist custom template changes inside the database", err)
 		}
@@ -279,6 +320,11 @@ func (handler *Handler) customTemplateUpdate(w http.ResponseWriter, r *http.Requ
 
 		return nil
 	})
+	saved = err == nil
+
+	if errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The source of the custom template changed during the update", err)
+	}
 
 	return response.TxResponse(w, customTemplate, err)
 }

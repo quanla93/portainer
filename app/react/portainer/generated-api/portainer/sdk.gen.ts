@@ -129,6 +129,9 @@ import type {
   DockerContainerGpusInspectData,
   DockerContainerGpusInspectErrors,
   DockerContainerGpusInspectResponses,
+  DockerContainerRecreateData,
+  DockerContainerRecreateErrors,
+  DockerContainerRecreateResponses,
   DockerDashboardData,
   DockerDashboardErrors,
   DockerDashboardResponses,
@@ -956,6 +959,8 @@ import {
   zDescribeResourceResponse,
   zDockerContainerGpusInspectPath,
   zDockerContainerGpusInspectResponse,
+  zDockerContainerRecreateBody,
+  zDockerContainerRecreatePath,
   zDockerDashboardPath,
   zDockerDashboardResponse2,
   zDockerImagesListPath,
@@ -1397,7 +1402,6 @@ import {
   zStackListResponse,
   zStackMigrateBody,
   zStackMigratePath,
-  zStackMigrateQuery,
   zStackMigrateResponse,
   zStackStartPath,
   zStackStartQuery,
@@ -2020,7 +2024,7 @@ export const customTemplateCreateString = <ThrowOnError extends boolean = true>(
 /**
  * Fetch container gpus data
  *
- * **Access policy**:
+ * **Access policy**: authenticated user with access to the environment and to the container through its resource control
  */
 export const dockerContainerGpusInspect = <ThrowOnError extends boolean = true>(
   options: Options<DockerContainerGpusInspectData, ThrowOnError>
@@ -2045,9 +2049,50 @@ export const dockerContainerGpusInspect = <ThrowOnError extends boolean = true>(
     responseType: 'json',
     responseValidator: async (data) =>
       await zDockerContainerGpusInspectResponse.parseAsync(data),
-    security: [{ name: 'Authorization', type: 'apiKey' }],
+    security: [
+      { name: 'X-API-KEY', type: 'apiKey' },
+      { name: 'Authorization', type: 'apiKey' },
+    ],
     url: '/docker/{environmentId}/containers/{containerId}/gpus',
     ...options,
+  });
+
+/**
+ * Recreate a container
+ *
+ * Recreates the container, optionally pulling its image first, and moves its resource control and webhook to the new container.
+ * **Access policy**: authenticated user with access to the environment and to the container through its resource control
+ */
+export const dockerContainerRecreate = <ThrowOnError extends boolean = true>(
+  options: Options<DockerContainerRecreateData, ThrowOnError>
+): RequestResult<
+  DockerContainerRecreateResponses,
+  DockerContainerRecreateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DockerContainerRecreateResponses,
+    DockerContainerRecreateErrors,
+    ThrowOnError
+  >({
+    requestValidator: async (data) =>
+      await z
+        .object({
+          body: zDockerContainerRecreateBody.optional(),
+          path: zDockerContainerRecreatePath,
+          query: z.never().optional(),
+        })
+        .parseAsync(data),
+    security: [
+      { name: 'X-API-KEY', type: 'apiKey' },
+      { name: 'Authorization', type: 'apiKey' },
+    ],
+    url: '/docker/{environmentId}/containers/{containerId}/recreate',
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers,
+    },
   });
 
 /**
@@ -4404,6 +4449,7 @@ export const gitOpsSourcesUpdateAccess = <ThrowOnError extends boolean = true>(
  * Test the connection of a stored source
  *
  * Tests connectivity for a GitOps source, applying optional overrides to the stored configuration.
+ * The test ignores the name and interval fields. To send any other field, the user must be the owner of the source or an administrator. Other users can only test the stored settings.
  * **Access policy**: authenticated
  */
 export const gitOpsSourcesTestById = <ThrowOnError extends boolean = true>(
@@ -9216,7 +9262,7 @@ export const registryConfigure = <ThrowOnError extends boolean = true>(
  * Test registry connection
  *
  * Test connection to a registry with provided credentials
- * **Access policy**: authenticated
+ * **Access policy**: administrator
  */
 export const registryPing = <ThrowOnError extends boolean = true>(
   options: Options<RegistryPingData, ThrowOnError>
@@ -9721,7 +9767,7 @@ export const stackUpdate = <ThrowOnError extends boolean = true>(
         .object({
           body: zStackUpdateBody,
           path: zStackUpdatePath,
-          query: zStackUpdateQuery,
+          query: zStackUpdateQuery.optional(),
         })
         .parseAsync(data),
     responseType: 'json',
@@ -9905,7 +9951,7 @@ export const stackMigrate = <ThrowOnError extends boolean = true>(
         .object({
           body: zStackMigrateBody,
           path: zStackMigratePath,
-          query: zStackMigrateQuery.optional(),
+          query: z.never().optional(),
         })
         .parseAsync(data),
     responseType: 'json',

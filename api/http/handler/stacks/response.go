@@ -7,6 +7,7 @@ import (
 	gittypes "github.com/portainer/portainer/api/git/types"
 	"github.com/portainer/portainer/api/gitops/workflows"
 	"github.com/portainer/portainer/api/http/security"
+	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 )
 
 // stackResponse extends a Stack response with the git source identifier.
@@ -44,6 +45,19 @@ func saveStackGitConfig(tx dataservices.DataStoreTx, userContext source.UserCont
 	}
 
 	return workflows.SaveWorkflowGitConfig(tx, userContext, workflowID, matchArtifact, oldSourceID, cfg)
+}
+
+// checkStoredPasswordReuse refuses to use the stored password of a stack with another URL, or with
+// TLS verification newly turned off
+func checkStoredPasswordReuse(stored, updated *gittypes.RepoConfig) *httperror.HandlerError {
+	if err := source.CheckStoredPasswordReuse(
+		&gittypes.GitSource{URL: stored.URL, Authentication: stored.Authentication, TLSSkipVerify: stored.TLSSkipVerify},
+		&gittypes.GitSource{URL: updated.URL, Authentication: updated.Authentication, TLSSkipVerify: updated.TLSSkipVerify},
+	); err != nil {
+		return httperror.BadRequest("Enter the password again to change the URL or to skip TLS verification", err)
+	}
+
+	return nil
 }
 
 func persistSourceSyncError(tx dataservices.DataStoreTx, securityContext *security.RestrictedRequestContext, sourceID portainer.SourceID, syncErr error) error {

@@ -3,8 +3,12 @@ package resourcecontrols
 import (
 	"errors"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 
 	portainer "github.com/portainer/portainer/api"
+	"github.com/portainer/portainer/api/dataservices"
 	httperrors "github.com/portainer/portainer/api/http/errors"
 	"github.com/portainer/portainer/api/http/security"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
@@ -63,20 +67,48 @@ func (handler *Handler) resourceControlUpdate(w http.ResponseWriter, r *http.Req
 		return httperror.BadRequest("Invalid request payload", err)
 	}
 
-	resourceControl, err := handler.DataStore.ResourceControl().Read(portainer.ResourceControlID(resourceControlID))
-	if handler.DataStore.IsErrObjectNotFound(err) {
-		return httperror.NotFound("Unable to find a resource control with the specified identifier inside the database", err)
-	} else if err != nil {
-		return httperror.InternalServerError("Unable to find a resource control with the specified identifier inside the database", err)
-	}
-
 	securityContext, err := security.RetrieveRestrictedRequestContext(r)
 	if err != nil {
 		return httperror.InternalServerError("Unable to retrieve info from request context", err)
 	}
 
+	var resourceControl *portainer.ResourceControl
+
+	err = handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		var err error
+		resourceControl, err = updateResourceControlTx(tx, portainer.ResourceControlID(resourceControlID), payload, securityContext)
+
+		return err
+	})
+
+	return response.TxResponse(w, resourceControl, err)
+}
+
+func updateResourceControlTx(tx dataservices.DataStoreTx, resourceControlID portainer.ResourceControlID, payload resourceControlUpdatePayload, securityContext *security.RestrictedRequestContext) (*portainer.ResourceControl, error) {
+	resourceControl, err := tx.ResourceControl().Read(resourceControlID)
+	if tx.IsErrObjectNotFound(err) {
+		return nil, httperror.NotFound("Unable to find a resource control with the specified identifier inside the database", err)
+	} else if err != nil {
+		return nil, httperror.InternalServerError("Unable to find a resource control with the specified identifier inside the database", err)
+	}
+
 	if !security.AuthorizedResourceControlAccess(resourceControl, securityContext) {
-		return httperror.Forbidden("Permission denied to access the resource control", httperrors.ErrResourceAccessDenied)
+		return nil, httperror.Forbidden("Permission denied to access the resource control", httperrors.ErrResourceAccessDenied)
+	}
+
+	if !securityContext.IsAdmin {
+		readOnly, err := isReadOnlyForResource(tx, resourceControl, securityContext)
+		if err != nil {
+			return nil, httperror.InternalServerError("Unable to verify the user role on the environment", err)
+		}
+
+		if readOnly {
+			return nil, httperror.Forbidden("Permission denied to update the resource control", security.ErrRoleReadOnly)
+		}
+	}
+
+	if resourceControl.Public && !payload.Public && !securityContext.IsAdmin {
+		return nil, httperror.Forbidden("Permission denied to make the resource control non-public", httperrors.ErrResourceAccessDenied)
 	}
 
 	resourceControl.Public = payload.Public
@@ -103,12 +135,61 @@ func (handler *Handler) resourceControlUpdate(w http.ResponseWriter, r *http.Req
 	resourceControl.TeamAccesses = teamAccesses
 
 	if !security.AuthorizedResourceControlUpdate(resourceControl, securityContext) {
-		return httperror.Forbidden("Permission denied to update the resource control", httperrors.ErrResourceAccessDenied)
+		return nil, httperror.Forbidden("Permission denied to update the resource control", httperrors.ErrResourceAccessDenied)
 	}
 
-	if err := handler.DataStore.ResourceControl().Update(resourceControl.ID, resourceControl); err != nil {
-		return httperror.InternalServerError("Unable to persist resource control changes inside the database", err)
+	if err := tx.ResourceControl().Update(resourceControl.ID, resourceControl); err != nil {
+		return nil, httperror.InternalServerError("Unable to persist resource control changes inside the database", err)
 	}
 
-	return response.JSON(w, resourceControl)
+	return resourceControl, nil
+}
+
+// isReadOnlyForResource reports whether the user's role forbids changing who can access the resource.
+// Only stacks record their environment. For any other resource, or when that environment is unknown or
+// gone, the user must be read-only on every environment they can access.
+func isReadOnlyForResource(tx dataservices.DataStoreTx, resourceControl *portainer.ResourceControl, securityContext *security.RestrictedRequestContext) (bool, error) {
+	if resourceControl.Type == portainer.StackResourceControl {
+		// See stackutils.ResourceControlID
+		prefix, _, _ := strings.Cut(resourceControl.ResourceID, "_")
+
+		if endpointID, err := strconv.Atoi(prefix); err == nil {
+			endpoint, err := tx.Endpoint().Endpoint(portainer.EndpointID(endpointID))
+			if err == nil {
+				group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+				if err != nil {
+					return false, err
+				}
+
+				return security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, endpoint, group), nil
+			} else if !tx.IsErrObjectNotFound(err) {
+				return false, err
+			}
+		}
+	}
+
+	endpoints, err := tx.Endpoint().Endpoints()
+	if err != nil {
+		return false, err
+	}
+
+	groups, err := tx.EndpointGroup().ReadAll()
+	if err != nil {
+		return false, err
+	}
+
+	accessibleIDs := security.AccessibleEndpointIDs(endpoints, groups, securityContext)
+
+	for i := range endpoints {
+		if !accessibleIDs.Contains(endpoints[i].ID) {
+			continue
+		}
+
+		groupIdx := slices.IndexFunc(groups, func(g portainer.EndpointGroup) bool { return g.ID == endpoints[i].GroupID })
+		if !security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, &endpoints[i], &groups[groupIdx]) {
+			return false, nil
+		}
+	}
+
+	return len(accessibleIDs) > 0, nil
 }

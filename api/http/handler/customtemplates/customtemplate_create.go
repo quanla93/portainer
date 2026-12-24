@@ -38,7 +38,7 @@ func (handler *Handler) customTemplateCreate(w http.ResponseWriter, r *http.Requ
 		return httperror.InternalServerError("Unable to retrieve info from request context", err)
 	}
 
-	customTemplate, err := handler.createCustomTemplate(method, r)
+	customTemplate, gitConfig, err := handler.createCustomTemplate(method, r)
 	if err != nil {
 		return httperror.InternalServerError("Unable to create custom template", err)
 	}
@@ -46,8 +46,24 @@ func (handler *Handler) customTemplateCreate(w http.ResponseWriter, r *http.Requ
 	customTemplate.CreatedByUserID = securityContext.UserID
 
 	err = handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		if gitConfig != nil {
+			userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
+			if err := workflows.CheckSourceUnchanged(tx, userContext, customTemplate.Artifact.Files[0].SourceID, gitConfig); err != nil {
+				return err
+			}
+		}
+
 		return createCustomTemplateTx(tx, customTemplate, securityContext)
 	})
+	if err != nil {
+		if err := handler.FileService.RemoveDirectory(customTemplate.ProjectPath); err != nil {
+			log.Warn().Err(err).Msg("unable to remove the custom template files")
+		}
+	}
+
+	if errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The source of the custom template changed during the creation", err)
+	}
 
 	return response.TxResponse(w, customTemplate, err)
 }
@@ -82,16 +98,19 @@ func createCustomTemplateTx(tx dataservices.DataStoreTx, customTemplate *portain
 	return nil
 }
 
-func (handler *Handler) createCustomTemplate(method string, r *http.Request) (*portainer.CustomTemplate, error) {
+// createCustomTemplate also returns the git configuration that was used to fetch the files, if any
+func (handler *Handler) createCustomTemplate(method string, r *http.Request) (*portainer.CustomTemplate, *gittypes.RepoConfig, error) {
 	switch method {
 	case "string":
-		return handler.createCustomTemplateFromFileContent(r)
+		customTemplate, err := handler.createCustomTemplateFromFileContent(r)
+		return customTemplate, nil, err
 	case "repository":
 		return handler.createCustomTemplateFromGitRepository(r)
 	case "file":
-		return handler.createCustomTemplateFromFileUpload(r)
+		customTemplate, err := handler.createCustomTemplateFromFileUpload(r)
+		return customTemplate, nil, err
 	}
-	return nil, errors.New("Invalid value for query parameter: method. Value must be one of: string, repository or file")
+	return nil, nil, errors.New("Invalid value for query parameter: method. Value must be one of: string, repository or file")
 }
 
 type customTemplateFromFileContentPayload struct {
@@ -277,17 +296,18 @@ func (payload *customTemplateFromGitRepositoryPayload) Validate(r *http.Request)
 // @param body body customTemplateFromGitRepositoryPayload true "Required when using method=repository"
 // @success 200 {object} portainer.CustomTemplate
 // @failure 400 "Invalid request"
+// @failure 409 "The source changed during the creation"
 // @failure 500 "Server error"
 // @router /custom_templates/create/repository [post]
-func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (*portainer.CustomTemplate, error) {
+func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (*portainer.CustomTemplate, *gittypes.RepoConfig, error) {
 	var payload customTemplateFromGitRepositoryPayload
 	if err := request.DecodeAndValidateJSONPayload(r, &payload); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	securityContext, err := security.RetrieveRestrictedRequestContext(r)
 	if err != nil {
-		return nil, httperror.InternalServerError("Unable to retrieve info from request context", err)
+		return nil, nil, httperror.InternalServerError("Unable to retrieve info from request context", err)
 	}
 
 	customTemplateID := handler.DataStore.CustomTemplate().GetNextIdentifier()
@@ -323,16 +343,25 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 		Password:                 payload.RepositoryPassword,
 	})
 	if httpErr != nil {
-		return nil, httpErr
+		return nil, nil, httpErr
 	}
 
 	if err := ssrf.CheckURL(r.Context(), gitConfig.URL); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	isValidProject := false
+	defer func() {
+		if !isValidProject {
+			if err := handler.FileService.RemoveDirectory(projectPath); err != nil {
+				log.Warn().Err(err).Msg("unable to remove git repository directory")
+			}
+		}
+	}()
 
 	commitHash, err := stackutils.DownloadGitRepository(context.TODO(), gitConfig, handler.GitService, getProjectPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sourceID := payload.SourceID
@@ -347,7 +376,7 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 			},
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sourceID = src.ID
 	}
@@ -360,44 +389,32 @@ func (handler *Handler) createCustomTemplateFromGitRepository(r *http.Request) (
 			Hash:     commitHash,
 		}},
 	}
-	isValidProject := true
-	defer func() {
-		if !isValidProject {
-			if err := handler.FileService.RemoveDirectory(projectPath); err != nil {
-				log.Warn().Err(err).Msg("unable to remove git repository directory")
-			}
-		}
-	}()
 
 	entryPath := filesystem.JoinPaths(projectPath, gitConfig.ConfigFilePath)
 
 	exists, err := handler.FileService.FileExists(entryPath)
-	if err != nil || !exists {
-		isValidProject = false
-	}
-
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if !exists {
 		if payload.Type == portainer.KubernetesStack {
-			return nil, errors.New("Invalid Manifest file, ensure that the Manifest file path is correct")
+			return nil, nil, errors.New("Invalid Manifest file, ensure that the Manifest file path is correct")
 		}
-		return nil, errors.New("Invalid Compose file, ensure that the Compose file path is correct")
+		return nil, nil, errors.New("Invalid Compose file, ensure that the Compose file path is correct")
 	}
 
 	info, err := os.Lstat(entryPath)
 	if err != nil {
-		isValidProject = false
-		return nil, err
+		return nil, nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 { // entry is a symlink
-		isValidProject = false
-		return nil, errors.New("Invalid Compose file, ensure that the Compose file is not a symbolic link")
+		return nil, nil, errors.New("Invalid Compose file, ensure that the Compose file is not a symbolic link")
 	}
 
-	return customTemplate, nil
+	isValidProject = true
+
+	return customTemplate, &gitConfig, nil
 }
 
 type customTemplateFromFileUploadPayload struct {

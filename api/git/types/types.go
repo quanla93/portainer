@@ -11,6 +11,9 @@ import (
 var (
 	ErrIncorrectRepositoryURL = errors.New("git repository could not be found, please ensure that the URL is correct")
 	ErrAuthenticationFailure  = errors.New("authentication failed, please ensure that the git credentials are correct")
+	ErrAuthorizationFailure   = errors.New("access to the git repository was denied, please ensure that the git credentials have access to it")
+	ErrRepositoryUnreachable  = errors.New("unable to reach the git repository, please ensure that the URL is correct and the repository is reachable from Portainer")
+	ErrTLSVerificationFailure = errors.New("the git repository's TLS certificate could not be verified, please ensure that it is trusted or skip TLS verification")
 	ErrSymlinkDetected        = errors.New("repository contains a symlink, which is not allowed for security reasons")
 )
 
@@ -78,7 +81,7 @@ func RepoName(rawURL string) string {
 }
 
 // NormalizeURL returns a canonical form of rawURL for deduplication purposes:
-// scheme and host are lowercased, embedded credentials are removed, trailing
+// the scheme and the ASCII letters of the host are lowercased, embedded credentials are removed, trailing
 // slashes and the .git suffix are stripped from the path. If the scheme is
 // absent it defaults to https.
 func NormalizeURL(rawURL string) (string, error) {
@@ -88,11 +91,23 @@ func NormalizeURL(rawURL string) (string, error) {
 	}
 
 	u.Scheme = strings.ToLower(cmp.Or(u.Scheme, "https"))
-	u.Host = strings.ToLower(u.Host)
+	u.Host = lowerASCII(u.Host)
 	u.User = nil
 	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
 
 	return u.String(), nil
+}
+
+// lowerASCII lowercases only A-Z. strings.ToLower also maps some other letters to ASCII ones, for
+// example U+0130 to "i", which would make different hosts equal.
+func lowerASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+
+		return r
+	}, s)
 }
 
 // SanitizeURL strips any userinfo (username/password) embedded in rawURL,

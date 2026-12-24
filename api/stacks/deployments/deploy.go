@@ -17,6 +17,7 @@ import (
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/scheduler"
 	"github.com/portainer/portainer/api/stacks/stackutils"
+	"github.com/portainer/portainer/pkg/authorization"
 
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
@@ -37,6 +38,15 @@ var singleflightGroup = &singleflight.Group{}
 // RedeployWhenChanged pull and redeploy the stack when git repo changed
 // Stack will always be redeployed if force deployment is set to true
 func RedeployWhenChanged(ctx context.Context, stackID portainer.StackID, deployer StackDeployer, datastore dataservices.DataStore, gitService portainer.GitService, fileService portainer.FileService) error {
+	return redeployStackWhenChanged(ctx, stackID, deployer, datastore, gitService, fileService, true)
+}
+
+// RedeployWhenChangedFromWebhook pull and redeploy the stack when git repo changed, including inactive stacks
+func RedeployWhenChangedFromWebhook(ctx context.Context, stackID portainer.StackID, deployer StackDeployer, datastore dataservices.DataStore, gitService portainer.GitService, fileService portainer.FileService) error {
+	return redeployStackWhenChanged(ctx, stackID, deployer, datastore, gitService, fileService, false)
+}
+
+func redeployStackWhenChanged(ctx context.Context, stackID portainer.StackID, deployer StackDeployer, datastore dataservices.DataStore, gitService portainer.GitService, fileService portainer.FileService, skipInactive bool) error {
 	stack, err := datastore.Stack().Read(stackID)
 	if dataservices.IsErrObjectNotFound(err) {
 		return scheduler.NewPermanentError(errors.WithMessagef(err, "failed to get the stack %v", stackID))
@@ -44,7 +54,9 @@ func RedeployWhenChanged(ctx context.Context, stackID portainer.StackID, deploye
 		return errors.WithMessagef(err, "failed to get the stack %v", stackID)
 	}
 
-	if stack.Status == portainer.StackStatusInactive {
+	if skipInactive && stack.Status == portainer.StackStatusInactive {
+		log.Debug().Int("stack_id", int(stack.ID)).Msg("skipping the redeploy of an inactive stack")
+
 		return nil
 	}
 
@@ -95,6 +107,18 @@ func redeployWhenChanged(ctx context.Context, stack *portainer.Stack, deployer S
 		return &StackAuthorMissingErr{int(stack.ID), author}
 	}
 
+	if roleID, restricted, err := authorRestrictedRole(datastore, user, endpoint); err != nil {
+		return errors.WithMessagef(err, "failed to resolve the role of the author of the stack %v", stack.ID)
+	} else if restricted {
+		log.Warn().
+			Int("stack_id", int(stack.ID)).
+			Int("endpoint_id", int(stack.EndpointID)).
+			Int("role_id", int(roleID)).
+			Msg("skipping the automatic update of a stack, the role of its author on the environment is read-only")
+
+		return nil
+	}
+
 	if !isEnvironmentOnline(endpoint) {
 		return nil
 	}
@@ -117,6 +141,42 @@ func redeployWhenChanged(ctx context.Context, stack *portainer.Stack, deployer S
 	return redeployWhenChangedSecondStage(ctx, stack, deployer, datastore, gitService, fileService, user, endpoint)
 }
 
+// authorRestrictedRole returns the role of the stack author on the environment when that role only
+// allows read operations. An author without any access policy is not reported.
+func authorRestrictedRole(datastore dataservices.DataStore, user *portainer.User, endpoint *portainer.Endpoint) (portainer.RoleID, bool, error) {
+	if user.Role == portainer.AdministratorRole {
+		return 0, false, nil
+	}
+
+	var access *authorization.ResolvedAccess
+	if err := datastore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		memberships, err := tx.TeamMembership().TeamMembershipsByUserID(user.ID)
+		if err != nil {
+			return err
+		}
+
+		// A missing group has no policies, the ones of the environment still apply
+		group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+		if tx.IsErrObjectNotFound(err) {
+			group = &portainer.EndpointGroup{}
+		} else if err != nil {
+			return err
+		}
+
+		access = authorization.ResolveEffectiveAccess(user.ID, endpoint, group, memberships)
+
+		return nil
+	}); err != nil {
+		return 0, false, err
+	}
+
+	if access == nil || !authorization.IsRestricted(access) {
+		return 0, false, nil
+	}
+
+	return access.Role.ID, true, nil
+}
+
 func redeployWhenChangedSecondStage(
 	ctx context.Context,
 	stack *portainer.Stack,
@@ -127,10 +187,23 @@ func redeployWhenChangedSecondStage(
 	user *portainer.User,
 	endpoint *portainer.Endpoint,
 ) error {
-	var teamMemberships []portainer.TeamMembership
+	var (
+		teamMemberships []portainer.TeamMembership
+		networkAccess   *stackutils.NetworkAccess
+	)
 	if err := datastore.ViewTx(func(tx dataservices.DataStoreTx) error {
 		var err error
 		teamMemberships, err = tx.TeamMembership().TeamMembershipsByUserID(user.ID)
+		if err != nil {
+			return err
+		}
+
+		if stack.Type == portainer.KubernetesStack {
+			return nil
+		}
+
+		networkAccess, err = LoadNetworkAccessTx(tx, endpoint.ID, user)
+
 		return err
 	}); err != nil {
 		return err
@@ -215,7 +288,7 @@ func redeployWhenChangedSecondStage(
 	redeployStack := func(stack *portainer.Stack) error {
 		var err error
 
-		if err := ValidateStackForUser(stack, endpoint, user, deployer, fileService); err != nil {
+		if err := ValidateStackForUser(ctx, stack, endpoint, user, networkAccess, deployer, fileService); err != nil {
 			return err
 		}
 		switch stack.Type {

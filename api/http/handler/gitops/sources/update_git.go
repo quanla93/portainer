@@ -9,6 +9,7 @@ import (
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/dataservices/source"
 	gittypes "github.com/portainer/portainer/api/git/types"
+	"github.com/portainer/portainer/api/gitops/workflows"
 	"github.com/portainer/portainer/api/http/security"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 	"github.com/portainer/portainer/pkg/libhttp/request"
@@ -52,6 +53,8 @@ func (payload *GitSourceUpdatePayload) Validate(_ *http.Request) error {
 // @id GitOpsSourcesUpdateGit
 // @summary Update a Git source
 // @description Updates an existing GitOps source backed by a Git repository.
+// @description Except to change the name, a user who is not an administrator must be the author of every stack and custom template that uses the source, with write access to the environments of the stacks.
+// @description To change the URL or turn off TLS verification of a source that has a password, send the password again.
 // @description **Access policy**: authenticated
 // @tags gitops
 // @security ApiKeyAuth
@@ -61,10 +64,10 @@ func (payload *GitSourceUpdatePayload) Validate(_ *http.Request) error {
 // @param id path int true "Source identifier"
 // @param body body GitSourceUpdatePayload true "Git source details"
 // @success 200 {object} portainer.Source
-// @failure 400 "Invalid request payload"
+// @failure 400 "Invalid request payload, or the password must be sent again"
 // @failure 403 "Access denied"
 // @failure 404 "Source not found"
-// @failure 409 "A source with this URL and credentials already exists"
+// @failure 409 "A source with this URL, credentials and TLS setting already exists"
 // @failure 500 "Server error"
 // @router /gitops/sources/{id} [put]
 func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -96,6 +99,12 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 			return err
 		}
 
+		if payload != (GitSourceUpdatePayload{Name: payload.Name}) {
+			if err := workflows.CheckSourceUpdateAccess(tx, userContext, sourceID, nil); err != nil {
+				return err
+			}
+		}
+
 		if err := ApplyGitSourceChanges(src, payload); err != nil {
 			return err
 		}
@@ -108,10 +117,12 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 		return httperror.NotFound("Unable to find a source with the specified identifier", err)
 	} else if errors.Is(err, ErrNotGitSource) {
 		return httperror.BadRequest("Source is not a Git source", err)
+	} else if errors.Is(err, source.ErrPasswordRequired) {
+		return httperror.BadRequest("Enter the password again to change the URL or to skip TLS verification", err)
 	} else if errors.Is(err, source.ErrNotEnoughPermission) {
 		return httperror.Forbidden("Not enough permissions to update source", err)
 	} else if errors.Is(err, source.ErrDuplicateSource) {
-		return httperror.Conflict("A source with this URL and credentials already exists", err)
+		return httperror.Conflict("A source with this URL, credentials and TLS setting already exists", err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to update source", err)
 	}
@@ -129,14 +140,20 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 	return response.JSON(w, src)
 }
 
-// ApplyGitSourceChanges applies the payload changes to the source in place
+// ApplyGitSourceChanges applies the payload changes to the source in place. It returns
+// source.ErrPasswordRequired when the changes need the password again and the payload has none.
 func ApplyGitSourceChanges(src *portainer.Source, payload GitSourceUpdatePayload) error {
+	var stored gittypes.GitSource
+	if src != nil && src.Git != nil {
+		stored = *src.Git
+	}
+
 	if err := ApplyBaseGitSourceChanges(src, payload); err != nil {
 		return err
 	}
 
 	if payload.Authentication == nil {
-		return nil
+		return source.CheckStoredPasswordReuse(&stored, src.Git)
 	}
 
 	if *payload.Authentication == (GitAuthenticationUpdatePayload{}) {
@@ -146,7 +163,11 @@ func ApplyGitSourceChanges(src *portainer.Source, payload GitSourceUpdatePayload
 
 	src.Git.Authentication = ApplyAuthChanges(src.Git.Authentication, *payload.Authentication)
 
-	return nil
+	if payload.Authentication.Password != nil {
+		return nil
+	}
+
+	return source.CheckStoredPasswordReuse(&stored, src.Git)
 }
 
 // ApplyBaseGitSourceChanges applies the non-authentication field changes (name,

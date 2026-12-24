@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -79,7 +80,8 @@ type Deployer interface {
 	Deploy(ctx context.Context, filePaths []string, options DeployOptions) error
 	Remove(ctx context.Context, projectName string, options RemoveOptions) error
 	Validate(ctx context.Context, filePaths []string, options Options) error
-	WaitForStatus(ctx context.Context, projectName string, options Options, status libstack.Status) libstack.WaitResult
+	FailedTaskIDs(ctx context.Context, projectName string, options Options) (map[string]struct{}, error)
+	WaitForStatus(ctx context.Context, projectName string, options Options, status libstack.Status, failedBefore map[string]struct{}) libstack.WaitResult
 }
 
 // SwarmDeployer implements Deployer using the Docker API in-process.
@@ -424,29 +426,71 @@ func encodeRegistryAuth(image string, registries []configtypes.AuthConfig) (stri
 		return "", fmt.Errorf("failed to parse image reference %q: %w", image, err)
 	}
 
-	domain := reference.Domain(named)
+	r, found := findImageRegistry(named, registries)
+	if !found {
+		return "", nil
+	}
+
+	encoded, err := registrytypes.EncodeAuthConfig(registrytypes.AuthConfig{
+		Username:      r.Username,
+		Password:      r.Password,
+		ServerAddress: r.ServerAddress,
+		Auth:          r.Auth,
+		IdentityToken: r.IdentityToken,
+		RegistryToken: r.RegistryToken,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to encode auth for registry %s: %w", r.ServerAddress, err)
+	}
+
+	return encoded, nil
+}
+
+// findImageRegistry returns the registry whose address points at the image's host.
+// When several registries share that host, such as one per Harbor project, the one
+// whose path is the longest prefix of the image path wins.
+func findImageRegistry(image reference.Named, registries []configtypes.AuthConfig) (configtypes.AuthConfig, bool) {
+	domain := reference.Domain(image)
 	if domain == "docker.io" {
 		domain = dockerregistry.IndexServer
 	}
 
+	imagePath := reference.Path(image)
+
+	var match configtypes.AuthConfig
+	matchPathLength := -1
+
 	for _, r := range registries {
-		if r.ServerAddress == domain {
-			encoded, err := registrytypes.EncodeAuthConfig(registrytypes.AuthConfig{
-				Username:      r.Username,
-				Password:      r.Password,
-				ServerAddress: r.ServerAddress,
-				Auth:          r.Auth,
-				IdentityToken: r.IdentityToken,
-				RegistryToken: r.RegistryToken,
-			})
-			if err != nil {
-				return "", fmt.Errorf("failed to encode auth for registry %s: %w", domain, err)
-			}
-			return encoded, nil
+		host, path := splitRegistryAddress(r.ServerAddress)
+		if host != domain || !isPathPrefix(path, imagePath) || len(path) <= matchPathLength {
+			continue
 		}
+
+		match = r
+		matchPathLength = len(path)
 	}
 
-	return "", nil
+	return match, matchPathLength >= 0
+}
+
+// splitRegistryAddress splits a registry address as typed by a user, such as
+// "https://registry.example.com/project/", into its host and its path.
+func splitRegistryAddress(address string) (host, path string) {
+	if address == dockerregistry.IndexServer {
+		return address, ""
+	}
+
+	address = strings.TrimPrefix(address, "https://")
+	address = strings.TrimPrefix(address, "http://")
+	address = strings.Trim(address, "/")
+
+	host, path, _ = strings.Cut(address, "/")
+
+	return host, path
+}
+
+func isPathPrefix(prefix, imagePath string) bool {
+	return prefix == "" || imagePath == prefix || strings.HasPrefix(imagePath, prefix+"/")
 }
 
 func deployServices(
@@ -813,15 +857,10 @@ func resolveFileObjectPaths(rawConfig map[string]any, section, root, composeDirR
 	}
 }
 
-// WaitForStatus blocks until all services in the stack reach the requested status,
-// or the context is cancelled. It polls the Docker API every second.
-func (d *SwarmDeployer) WaitForStatus(
-	ctx context.Context,
-	projectName string,
-	options Options,
-	status libstack.Status,
-) libstack.WaitResult {
-	waitResult := libstack.WaitResult{Status: status}
+// FailedTaskIDs returns the IDs of the stack's failed tasks. Pass them to WaitForStatus
+// after a deploy to ignore failures from before it.
+func (d *SwarmDeployer) FailedTaskIDs(ctx context.Context, projectName string, options Options) (map[string]struct{}, error) {
+	var ids map[string]struct{}
 
 	// WithCli replaces the context with Background internally, so we capture the
 	// caller's context here to preserve cancellation.
@@ -831,59 +870,46 @@ func (d *SwarmDeployer) WaitForStatus(
 		ctx,
 		cliOptions(options.Host, options.Registries),
 		func(_ context.Context, dockerCLI *command.DockerCli) error {
-			apiClient := dockerCLI.Client()
+			var err error
+			ids, err = readFailedTaskIDs(callerCtx, dockerCLI.Client(), projectName)
 
-			for {
-				if callerCtx.Err() != nil {
-					waitResult.ErrorMsg = "failed to wait for status: " + callerCtx.Err().Error()
-					return nil
-				}
+			return err
+		})
 
-				time.Sleep(time.Second)
+	return ids, err
+}
 
-				services, err := getStackServices(callerCtx, apiClient, projectName)
-				if err != nil {
-					log.Warn().Str("project_name", projectName).Err(err).Msg("failed to list stack services")
-					continue
-				}
+func readFailedTaskIDs(ctx context.Context, apiClient client.APIClient, projectName string) (map[string]struct{}, error) {
+	tasks, err := getStackTasks(ctx, apiClient, projectName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list stack tasks: %w", err)
+	}
 
-				if len(services) == 0 && status == libstack.StatusRemoved {
-					return nil
-				}
+	return failedTaskIDs(tasks), nil
+}
 
-				var serviceStatuses []libstack.Status
+// WaitForStatus checks the stack every second until it reaches status, a service fails,
+// or ctx ends. It ignores the tasks in failedBefore.
+func (d *SwarmDeployer) WaitForStatus(
+	ctx context.Context,
+	projectName string,
+	options Options,
+	status libstack.Status,
+	failedBefore map[string]struct{},
+) libstack.WaitResult {
+	var waitResult libstack.WaitResult
 
-				for _, svc := range services {
-					svcStatus, errorMessage, err := getServiceStatus(callerCtx, apiClient, svc)
-					if err != nil {
-						log.Warn().
-							Str("project_name", projectName).
-							Str("service_name", svc.Spec.Name).
-							Err(err).
-							Msg("failed to get service status")
-						continue
-					}
+	// WithCli replaces the context with Background internally, so we capture the
+	// caller's context here to preserve cancellation.
+	callerCtx := ctx
 
-					if errorMessage != "" {
-						// An error message means a service failed, so the result must reflect that.
-						waitResult.Status = libstack.StatusError
-						waitResult.ErrorMsg = errorMessage
-						return nil
-					}
+	err := libstack.WithCli(
+		ctx,
+		cliOptions(options.Host, options.Registries),
+		func(_ context.Context, dockerCLI *command.DockerCli) error {
+			waitResult = waitForStatus(callerCtx, dockerCLI.Client(), projectName, status, failedBefore)
 
-					serviceStatuses = append(serviceStatuses, svcStatus)
-				}
-
-				if aggregateStatus(serviceStatuses) == status {
-					return nil
-				}
-
-				log.Debug().
-					Str("project_name", projectName).
-					Str("required_status", string(status)).
-					Str("status", string(aggregateStatus(serviceStatuses))).
-					Msg("waiting for status")
-			}
+			return nil
 		})
 
 	if err != nil && waitResult.ErrorMsg == "" {
@@ -892,6 +918,86 @@ func (d *SwarmDeployer) WaitForStatus(
 	}
 
 	return waitResult
+}
+
+func waitForStatus(
+	ctx context.Context,
+	apiClient client.APIClient,
+	projectName string,
+	status libstack.Status,
+	failedBefore map[string]struct{},
+) libstack.WaitResult {
+	if failedBefore == nil {
+		ids, err := readFailedTaskIDs(ctx, apiClient, projectName)
+		if err != nil {
+			log.Warn().Err(err).Str("project_name", projectName).Msg("failed to list stack tasks")
+		}
+
+		failedBefore = ids
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return libstack.WaitResult{Status: status, ErrorMsg: "failed to wait for status: " + ctx.Err().Error()}
+		}
+
+		time.Sleep(time.Second)
+
+		services, err := apiClient.ServiceList(ctx, swarm.ServiceListOptions{
+			Filters: getStackFilter(projectName),
+			Status:  true,
+		})
+		if err != nil {
+			log.Warn().Str("project_name", projectName).Err(err).Msg("failed to list stack services")
+			continue
+		}
+
+		if len(services) == 0 && status == libstack.StatusRemoved {
+			return libstack.WaitResult{Status: status}
+		}
+
+		tasks, err := getStackTasks(ctx, apiClient, projectName)
+		if err != nil {
+			log.Warn().Err(err).Str("project_name", projectName).Msg("failed to list stack tasks")
+			continue
+		}
+
+		// If reading the tasks outside the loop failed, note the failed tasks now,
+		// so crashes from before this deploy are ignored.
+		if failedBefore == nil {
+			failedBefore = failedTaskIDs(tasks)
+		}
+
+		newFailures := latestNewFailureByService(tasks, failedBefore)
+
+		var serviceStatuses []libstack.Status
+
+		for _, svc := range services {
+			svcStatus, errorMessage := getServiceStatus(svc, tasks, newFailures[svc.ID])
+			if errorMessage != "" {
+				// An error message means a service failed, so the result must reflect that.
+				return libstack.WaitResult{Status: libstack.StatusError, ErrorMsg: errorMessage}
+			}
+
+			serviceStatuses = append(serviceStatuses, svcStatus)
+		}
+
+		stackStatus := aggregateStatus(serviceStatuses)
+		if stackStatus == status {
+			return libstack.WaitResult{Status: status}
+		}
+
+		// A stack whose services have all run to completion will never be running.
+		if status == libstack.StatusRunning && stackStatus == libstack.StatusCompleted {
+			return libstack.WaitResult{Status: libstack.StatusCompleted}
+		}
+
+		log.Debug().
+			Str("project_name", projectName).
+			Str("required_status", string(status)).
+			Str("status", string(stackStatus)).
+			Msg("waiting for status")
+	}
 }
 
 func aggregateStatus(statuses []libstack.Status) libstack.Status {
@@ -909,64 +1015,210 @@ func aggregateStatus(statuses []libstack.Status) libstack.Status {
 	return libstack.AggregateStatusCounts(statusCounts, len(statuses))
 }
 
-func getServiceStatus(
-	ctx context.Context,
-	apiClient client.APIClient,
-	svc swarm.Service,
-) (libstack.Status, string, error) {
-	tasks, err := apiClient.TaskList(ctx, swarm.TaskListOptions{
-		Filters: filters.NewArgs(filters.KeyValuePair{Key: "service", Value: svc.ID}),
-	})
-	if err != nil {
-		return "", "", fmt.Errorf("failed to list tasks for service %s: %w", svc.Spec.Name, err)
+// getServiceStatus decides the status of one service:
+//   - Running when enough tasks are running
+//   - Completed when no task is running and the latest task of every replica exited
+//     successfully and will not be restarted, as for a job or a service with restart_policy none
+//   - Error when not enough tasks are running and newFailure is set
+//   - Starting otherwise
+//
+// tasks are the stack's tasks.
+func getServiceStatus(svc swarm.Service, tasks []swarm.Task, newFailure *swarm.Task) (libstack.Status, string) {
+	// Fallback for Docker engines older than 20.10, which do not return
+	// ServiceStatus: compute the same counts from the task list.
+	serviceStatus := svc.ServiceStatus
+	if serviceStatus == nil {
+		serviceStatus = serviceStatusFromTasks(svc, tasks)
 	}
 
-	expectedRunningTaskCount := 0
+	latest := latestTaskByReplica(svc, tasks)
 
-	if svc.Spec.Mode.Replicated != nil {
-		expectedRunningTaskCount = int(*svc.Spec.Mode.Replicated.Replicas)
+	// Swarm only counts the tasks of a global service that it still wants to run, so the
+	// count drops to 0 once they have all exited. Count the nodes the service has a task on
+	// instead, on a copy so the service's own status is left as Swarm reported it.
+	if isGlobal(svc) {
+		counts := *serviceStatus
+		counts.DesiredTasks = uint64(len(latest))
+		serviceStatus = &counts
 	}
 
-	if svc.Spec.Mode.Global != nil {
-		nodes, err := apiClient.NodeList(ctx, swarm.NodeListOptions{})
-		if err != nil {
-			return "", "", fmt.Errorf("failed to list nodes: %w", err)
-		}
-
-		expectedRunningTaskCount = len(nodes)
+	// Running once every replica has a running task. Old tasks that are still stopping
+	// count as running too, so RunningTasks can briefly be higher than DesiredTasks:
+	//   - start-first update of 2 replicas: 4/2
+	//   - scale down from 3 to 1: 3/1
+	if serviceStatus.RunningTasks >= serviceStatus.DesiredTasks {
+		return libstack.StatusRunning, ""
 	}
 
-	if expectedRunningTaskCount != 0 {
-		runningTaskCount := 0
+	if serviceStatus.RunningTasks == 0 && hasCompleted(svc, serviceStatus, latest) {
+		return libstack.StatusCompleted, ""
+	}
 
-		for _, task := range tasks {
-			if task.Status.State == swarm.TaskStateRunning {
-				runningTaskCount++
-			}
+	if newFailure != nil {
+		return libstack.StatusError, newFailure.Status.Err
+	}
+
+	return libstack.StatusStarting, ""
+}
+
+// replica identifies a replica of a service: its node for a global service, which has no
+// slots, or its slot otherwise.
+type replica struct {
+	slot   int
+	nodeID string
+}
+
+func replicaOf(svc swarm.Service, task swarm.Task) replica {
+	if isGlobal(svc) {
+		return replica{nodeID: task.NodeID}
+	}
+
+	return replica{slot: task.Slot}
+}
+
+func isGlobal(svc swarm.Service) bool {
+	return svc.Spec.Mode.Global != nil || svc.Spec.Mode.GlobalJob != nil
+}
+
+// latestTaskByReplica returns the newest task of each replica of the service. Swarm
+// creates a new task whenever it restarts or updates a replica, so older tasks no
+// longer matter.
+func latestTaskByReplica(svc swarm.Service, tasks []swarm.Task) map[replica]swarm.Task {
+	latest := make(map[replica]swarm.Task)
+
+	for _, task := range tasks {
+		if task.ServiceID != svc.ID {
+			continue
 		}
 
-		if runningTaskCount == expectedRunningTaskCount {
-			return libstack.StatusRunning, "", nil
+		r := replicaOf(svc, task)
+		if previous, found := latest[r]; found && !task.CreatedAt.After(previous.CreatedAt) {
+			continue
 		}
+
+		latest[r] = task
+	}
+
+	// For a global service, each node is a replica. When Swarm stops the task on a node,
+	// for example because the node was drained, that node no longer runs the service, so
+	// leave the node out.
+	if isGlobal(svc) {
+		maps.DeleteFunc(latest, func(_ replica, task swarm.Task) bool { return stoppedBySwarm(task) })
+	}
+
+	return latest
+}
+
+// stoppedBySwarm reports whether Swarm stopped the task before it exited on its
+// own, for example because its node was drained or no longer matches the placement
+// constraints.
+func stoppedBySwarm(task swarm.Task) bool {
+	exited := task.Status.State == swarm.TaskStateComplete || isFailed(task.Status.State)
+
+	return task.DesiredState == swarm.TaskStateShutdown && !exited
+}
+
+// hasCompleted reports whether the latest task of each of the desired replicas has
+// finished. A replica without a task yet is not finished.
+func hasCompleted(svc swarm.Service, serviceStatus *swarm.ServiceStatus, latest map[replica]swarm.Task) bool {
+	// A replicated job runs at most MaxConcurrent tasks at a time, so between batches every
+	// task it has created can be finished while more runs are still to come. CompletedTasks
+	// only counts the tasks of the job's current run.
+	job := svc.Spec.Mode.ReplicatedJob
+	if job != nil && job.TotalCompletions != nil && serviceStatus.CompletedTasks < *job.TotalCompletions {
+		return false
+	}
+
+	if len(latest) == 0 || uint64(len(latest)) < serviceStatus.DesiredTasks {
+		return false
+	}
+
+	// A task is finished only when Swarm no longer wants it running. If Swarm still wants a
+	// complete task running, it means Swarm has not yet decided whether to restart the task,
+	// so the service has not completed yet.
+	for _, task := range latest {
+		if task.Status.State != swarm.TaskStateComplete || task.DesiredState == swarm.TaskStateRunning {
+			return false
+		}
+	}
+
+	return true
+}
+
+// serviceStatusFromTasks counts the running and desired tasks of a service from its
+// tasks, the same way Swarm does. Docker engines older than 20.10 do not return
+// ServiceStatus, so the counts are computed here instead.
+func serviceStatusFromTasks(svc swarm.Service, tasks []swarm.Task) *swarm.ServiceStatus {
+	status := &swarm.ServiceStatus{}
+
+	// A service is either replicated or global, never both. A replicated service wants
+	// as many tasks as its replica count.
+	replicated := svc.Spec.Mode.Replicated
+	if replicated != nil && replicated.Replicas != nil {
+		status.DesiredTasks = *replicated.Replicas
 	}
 
 	for _, task := range tasks {
-		switch task.Status.State {
-		case swarm.TaskStateRunning:
-			return libstack.StatusRunning, "", nil
-		case swarm.TaskStatePending, swarm.TaskStateStarting:
-			return libstack.StatusStarting, "", nil
-		case swarm.TaskStateRemove:
-			return libstack.StatusRemoving, "", nil
-		case swarm.TaskStateFailed, swarm.TaskStateRejected:
-			// Rejected means the task could never start (e.g. missing image, no disk space).
-			return libstack.StatusError, task.Status.Err, nil
-		default:
-			return libstack.StatusUnknown, "", nil
+		if task.ServiceID != svc.ID {
+			continue
+		}
+
+		if task.Status.State == swarm.TaskStateRunning {
+			status.RunningTasks++
+		}
+
+		// A global service has no replica count. Swarm gives each node that should run
+		// it one task with desired state Running. Old tasks have desired state Shutdown,
+		// so counting the Running ones gives the number of tasks the service needs.
+		if svc.Spec.Mode.Global != nil && task.DesiredState == swarm.TaskStateRunning {
+			status.DesiredTasks++
 		}
 	}
 
-	return libstack.StatusUnknown, "", nil
+	return status
+}
+
+// failedTaskIDs returns the IDs of the tasks that have failed. It never returns nil.
+func failedTaskIDs(tasks []swarm.Task) map[string]struct{} {
+	ids := make(map[string]struct{})
+
+	for _, task := range tasks {
+		if isFailed(task.Status.State) {
+			ids[task.ID] = struct{}{}
+		}
+	}
+
+	return ids
+}
+
+// latestNewFailureByService returns the most recent failed task for each service, it includes
+// Failed and Rejected tasks, skipping tasks listed in failedBefore.
+func latestNewFailureByService(tasks []swarm.Task, failedBefore map[string]struct{}) map[string]*swarm.Task {
+	latest := make(map[string]*swarm.Task)
+
+	for i, task := range tasks {
+		if !isFailed(task.Status.State) {
+			continue
+		}
+
+		if _, seen := failedBefore[task.ID]; seen {
+			continue
+		}
+
+		if previous, found := latest[task.ServiceID]; found && !task.Status.Timestamp.After(previous.Status.Timestamp) {
+			continue
+		}
+
+		latest[task.ServiceID] = &tasks[i]
+	}
+
+	return latest
+}
+
+// isFailed reports whether a task failed while running, or was rejected before it could
+// start, for example because its image is missing.
+func isFailed(state swarm.TaskState) bool {
+	return state == swarm.TaskStateFailed || state == swarm.TaskStateRejected
 }
 
 // waitOnTasks polls until all tasks belonging to the namespace reach a terminal state.

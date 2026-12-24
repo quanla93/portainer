@@ -12,6 +12,7 @@ import (
 	gittypes "github.com/portainer/portainer/api/git/types"
 	"github.com/portainer/portainer/api/git/update"
 	"github.com/portainer/portainer/api/gitops/sources"
+	"github.com/portainer/portainer/api/gitops/workflows"
 	httperrors "github.com/portainer/portainer/api/http/errors"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/stacks/stackutils"
@@ -51,7 +52,7 @@ func (payload *stackGitUpdatePayload) Validate(r *http.Request) error {
 
 // @id StackUpdateGit
 // @summary Update a stack's Git configs
-// @description Update the Git settings in a stack, e.g., RepositoryReferenceName and AutoUpdate. When SourceID is set, URL/auth/TLS are taken from the referenced Source.
+// @description Update the Git settings in a stack, e.g., RepositoryReferenceName and AutoUpdate. When SourceID is set, URL/auth/TLS are taken from the referenced Source. To change the URL or turn off TLS verification while keeping authentication, send the password again.
 // @description **Access policy**: authenticated
 // @tags stacks
 // @security ApiKeyAuth
@@ -59,12 +60,13 @@ func (payload *stackGitUpdatePayload) Validate(r *http.Request) error {
 // @accept json
 // @produce json
 // @param id path int true "Stack identifier"
-// @param endpointId query int false "Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack."
+// @param endpointId query int false "Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded."
 // @param body body stackGitUpdatePayload true "Git configs for pull and redeploy a stack"
 // @success 200 {object} stackResponse "Success"
 // @failure 400 "Invalid request"
 // @failure 403 "Permission denied"
 // @failure 404 "Not found"
+// @failure 409 "Conflict"
 // @failure 500 "Server error"
 // @router /stacks/{id}/git [post]
 func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
@@ -83,14 +85,30 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		return httperror.NotFound("Unable to find a stack with the specified identifier inside the database", err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to find a stack with the specified identifier inside the database", err)
-	} else if stack.WorkflowID == 0 {
-		msg := "No Git config in the found stack"
-		return httperror.InternalServerError(msg, errors.New(msg))
 	}
 
 	securityContext, err := security.RetrieveRestrictedRequestContext(r)
 	if err != nil {
 		return httperror.InternalServerError("Unable to retrieve info from request context", err)
+	}
+
+	// This is a work-around for stacks created before Portainer version 1.18.0
+	// The EndpointID property is not set on these stacks. The optional EndpointID query parameter
+	// can be used to associate a valid environment(endpoint) identifier to the stack.
+	endpointID, err := request.RetrieveNumericQueryParameter(r, "endpointId", true)
+	if err != nil {
+		return httperror.BadRequest("Invalid query parameter: endpointId", err)
+	}
+
+	resolvedEndpointID, httpErr := resolveStackEndpointID(securityContext, stack, portainer.EndpointID(endpointID))
+	if httpErr != nil {
+		return httpErr
+	}
+	stack.EndpointID = resolvedEndpointID
+
+	if stack.WorkflowID == 0 {
+		msg := "No Git config in the found stack"
+		return httperror.InternalServerError(msg, errors.New(msg))
 	}
 
 	var gitConfig *gittypes.RepoConfig
@@ -118,17 +136,6 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		if isUnique, err := handler.checkUniqueWebhookID(handler.DataStore, payload.AutoUpdate.Webhook); !isUnique || err != nil {
 			return httperror.Conflict("Webhook ID already exists", errors.New("webhook ID already exists"))
 		}
-	}
-
-	// TODO: this is a work-around for stacks created with Portainer version >= 1.17.1
-	// The EndpointID property is not available for these stacks, this API environment(endpoint)
-	// can use the optional EndpointID query parameter to associate a valid environment(endpoint) identifier to the stack.
-	endpointID, err := request.RetrieveNumericQueryParameter(r, "endpointId", true)
-	if err != nil {
-		return httperror.BadRequest("Invalid query parameter: endpointId", err)
-	}
-	if endpointID != int(stack.EndpointID) {
-		stack.EndpointID = portainer.EndpointID(endpointID)
 	}
 
 	endpoint, err := handler.DataStore.Endpoint().Endpoint(stack.EndpointID)
@@ -179,6 +186,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		}
 	}
 
+	usedConfig := *gitConfig
+
 	// Update gitConfig based on payload; the updated config is saved to Source (not stack.GitConfig).
 	gitConfig.ReferenceName = payload.RepositoryReferenceName
 	if payload.ConfigFilePath != "" {
@@ -210,6 +219,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		if src.Git == nil {
 			return httperror.BadRequest("Source has no git configuration", errors.New("source has no git config"))
 		}
+
+		usedConfig = *workflows.MergeSourceAndFile(src, nil)
 	} else {
 		gitConfig.TLSSkipVerify = payload.TLSSkipVerify
 		if payload.RepositoryURL != "" {
@@ -222,6 +233,10 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 			// When the existing stack is using the custom username/password and the password is not updated,
 			// the stack should keep using the saved username/password
 			if password == "" && gitConfig.Authentication != nil {
+				if err := checkStoredPasswordReuse(&usedConfig, gitConfig); err != nil {
+					return err
+				}
+
 				password = gitConfig.Authentication.Password
 			}
 
@@ -258,6 +273,10 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 
 		uc := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 
+		if err := workflows.CheckSourceUnchanged(tx, uc, effectiveSourceID, &usedConfig); err != nil {
+			return err
+		}
+
 		if err := saveStackGitConfig(tx, uc, stack.WorkflowID, stack.ID, sourceID, payload.SourceID, gitConfig); err != nil {
 			return err
 		}
@@ -266,7 +285,13 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		resp, err = newStackResponse(tx, uc, stack)
 
 		return err
-	}); err != nil {
+	}); errors.Is(err, source.ErrNotEnoughPermission) {
+		return httperror.Forbidden("Not enough permissions to update the source of the stack", err)
+	} else if errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The source of the stack changed during the update", err)
+	} else if errors.Is(err, source.ErrDuplicateSource) {
+		return httperror.Conflict("A source with this URL, credentials and TLS setting already exists", err)
+	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", err)
 	}
 

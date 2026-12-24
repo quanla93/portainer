@@ -49,6 +49,7 @@ function RoleCell({
   }
   return (
     <RollEdit
+      currentRole={item.Role}
       value={updateValue}
       onChange={(value) => meta.roles.setRolesValue(item.Id, type, value)}
     />
@@ -56,9 +57,11 @@ function RoleCell({
 }
 
 function RollEdit({
+  currentRole,
   value,
   onChange,
 }: {
+  currentRole: Access['Role'];
   value: number;
   onChange(value?: number): void;
 }) {
@@ -70,13 +73,18 @@ function RollEdit({
     return null;
   }
 
+  // the default and unsupported roles are not in the list, without them the select would show another role
+  const options = rolesQuery.data.some((o) => o.value === currentRole.Id)
+    ? rolesQuery.data
+    : [{ label: currentRole.Name, value: currentRole.Id }, ...rolesQuery.data];
+
   return (
     <div className="flex max-w-xs items-center gap-3">
       <Select
         aria-label="Role"
         data-cy="role-select"
         value={value}
-        options={rolesQuery.data}
+        options={options}
         onChange={(e) => onChange(parseInt(e.target.value, 10))}
       />
       <Button

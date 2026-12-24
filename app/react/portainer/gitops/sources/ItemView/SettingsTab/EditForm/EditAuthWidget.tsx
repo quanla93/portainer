@@ -5,10 +5,11 @@ import { Card } from '@@/primitives/Card';
 
 import { GitAuthentication } from '../../../components/GitAuthentication';
 
-import { SettingsFormValues } from './types';
+import { SettingsFormValues, isPasswordRequired } from './types';
 
 export function EditAuthWidget() {
-  const { values, errors, setValues } = useFormikContext<SettingsFormValues>();
+  const { values, initialValues, errors, setValues } =
+    useFormikContext<SettingsFormValues>();
 
   return (
     <Card.Container>
@@ -24,7 +25,7 @@ export function EditAuthWidget() {
             username: values.username,
             password: values.password,
           }}
-          isEditing
+          isEditing={!isPasswordRequired(values, initialValues)}
           errors={{ username: errors.username, password: errors.password }}
           onChange={(changed) =>
             setValues((oldValues) => ({ ...oldValues, ...changed }))

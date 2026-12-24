@@ -25,8 +25,17 @@ type CloneOptions struct {
 	TLSSkipVerify bool `example:"false"`
 }
 
+// RestoreBackup puts back the project directory that CloneWithBackup replaced. Call it before the clean function.
+func RestoreBackup(projectPath string) error {
+	return filesystem.MoveDirectory(backupPath(projectPath), projectPath, true)
+}
+
+func backupPath(projectPath string) string {
+	return projectPath + "-old"
+}
+
 func CloneWithBackup(ctx context.Context, gitService portainer.GitService, fileService portainer.FileService, options CloneOptions) (clean func(), err error) {
-	backupProjectPath := options.ProjectPath + "-old"
+	backupProjectPath := backupPath(options.ProjectPath)
 	cleanUp := false
 	cleanFn := func() {
 		if !cleanUp {
@@ -54,7 +63,7 @@ func CloneWithBackup(ctx context.Context, gitService portainer.GitService, fileS
 		options.TLSSkipVerify,
 	); err != nil {
 		cleanUp = false
-		if err := filesystem.MoveDirectory(backupProjectPath, options.ProjectPath, false); err != nil {
+		if err := filesystem.MoveDirectory(backupProjectPath, options.ProjectPath, true); err != nil {
 			log.Warn().Err(err).Msg("failed restoring backup folder")
 		}
 

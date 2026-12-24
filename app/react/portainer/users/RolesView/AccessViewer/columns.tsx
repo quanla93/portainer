@@ -42,22 +42,6 @@ function AccessCell({
 }: CellContext<AccessViewerPolicyModel, unknown>) {
   const { isPureAdmin } = useCurrentUser();
 
-  if (item.roleId === 0) {
-    return (
-      <>
-        User access all environments
-        <div>
-          <Link
-            to="portainer.settings.edgeCompute"
-            data-cy={`manage-access-button-${item.roleName}`}
-          >
-            {manageAccessLabel}
-          </Link>
-        </div>
-      </>
-    );
-  }
-
   return (
     <>
       {prefix(item.teamName)} access defined on{' '}

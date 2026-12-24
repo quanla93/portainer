@@ -1,9 +1,13 @@
 package kubernetes
 
 import (
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/jwt"
 	"github.com/portainer/portainer/api/kubernetes/cli"
+	"github.com/portainer/portainer/pkg/libhttp/ssrf"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -465,6 +470,159 @@ func TestProxyPortainerConfigUpdate(t *testing.T) {
 			_, cached := factory.GetProxyKubeClient("1", "2")
 			assert.Equal(t, !tt.expectRefreshed, cached, "client cache should only be cleared after an accepted write")
 			assert.Equal(t, tt.expectRefreshed, len(kcl.setupUserIDs) > 0, "service accounts should only be rebuilt after an accepted write")
+		})
+	}
+}
+
+func TestBaseTransportSendRequestWaitsForTheTunnel(t *testing.T) {
+	t.Parallel()
+
+	f := func(tunnelUp, reopensOnNewPort, canWait bool, body io.Reader, waitErr error, wantWaits int, wantErr bool) {
+		t.Helper()
+
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+
+		addr := server.Listener.Addr().String()
+
+		// Until the tunnel is up nothing listens on its port, so dialing it is refused
+		bringTunnelUp := func() (string, error) {
+			listenAddr := addr
+			if reopensOnNewPort {
+				listenAddr = "127.0.0.1:0"
+			}
+
+			listener, err := net.Listen("tcp", listenAddr)
+			if err != nil {
+				return "", err
+			}
+
+			server.Listener = listener
+			server.Start()
+
+			return listener.Addr().String(), nil
+		}
+
+		if tunnelUp {
+			server.Start()
+		} else {
+			err := server.Listener.Close()
+			require.NoError(t, err)
+		}
+
+		waits := 0
+		transport := &baseTransport{httpTransport: ssrf.NewTransport(nil)}
+		if canWait {
+			transport.waitForTunnel = func() (string, error) {
+				waits++
+				if waitErr != nil {
+					return "", waitErr
+				}
+
+				return bringTunnelUp()
+			}
+		}
+
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/version", body)
+		require.NoError(t, err)
+
+		response, err := transport.sendRequest(request)
+		require.Equal(t, wantWaits, waits)
+
+		if wantErr {
+			require.Error(t, err)
+
+			return
+		}
+
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+
+		err = response.Body.Close()
+		require.NoError(t, err)
+	}
+
+	// The tunnel is up: the request goes through without waiting
+	f(true, false, true, nil, nil, 0, false)
+
+	// The tunnel is down: a request without a body waits for it and is retried
+	f(false, false, true, nil, nil, 1, false)
+
+	// The tunnel reopens on another port: the retry goes to the new port
+	f(false, true, true, nil, nil, 1, false)
+
+	// The tunnel is down: a request with a body is not retried, as its body may already be consumed
+	f(false, false, true, strings.NewReader("{}"), nil, 0, true)
+
+	// The tunnel is down and waiting for it fails: the error is returned
+	f(false, false, true, nil, errors.New("unable to open the tunnel"), 1, true)
+
+	// Transports that don't go through a tunnel never wait
+	f(false, false, false, nil, nil, 0, true)
+}
+
+// agentRouteAccessTests are the paths a Kubernetes agent environment's proxy can
+// forward once the environment prefix is stripped. A standard user may reach
+// only the Kubernetes API and the DockerHub rate-limit check; every other agent
+// route acts as the agent itself.
+var agentRouteAccessTests = []struct {
+	name          string
+	admin         bool
+	path          string
+	wantForwarded bool
+}{
+	{name: "standard user reaches the Kubernetes API", path: "/kubernetes/api/v1/namespaces", wantForwarded: true},
+	{name: "standard user reaches the Kubernetes API root", path: "/kubernetes", wantForwarded: true},
+	{name: "standard user reaches the Kubernetes API root with a trailing slash", path: "/kubernetes/", wantForwarded: true},
+	{name: "standard user reaches the DockerHub rate limits", path: "/v2/dockerhub/0", wantForwarded: true},
+	{name: "standard user cannot read the agent's service account token", path: "/browse/get?path=/var/run/secrets/kubernetes.io/serviceaccount/token"},
+	{name: "standard user cannot write files in the agent", path: "/browse/put"},
+	{name: "standard user cannot browse through the v1 API", path: "/v1/browse/volume/ls?path=/"},
+	{name: "standard user cannot browse through the v2 API", path: "/v2/browse/ls?path=/"},
+	{name: "standard user cannot read host info", path: "/host/info"},
+	{name: "standard user cannot read the Edge key", path: "/key"},
+	{name: "standard user cannot list agents", path: "/agents"},
+	{name: "standard user cannot read diagnostics", path: "/diagnostics"},
+	{name: "standard user cannot open agent websockets", path: "/websocket/pod"},
+	{name: "standard user cannot deploy through the agent's stack API", path: "/v2/kubernetes/stack"},
+	{name: "standard user cannot reach the KubeSolo API", path: "/kubesolo/upgrade"},
+	{name: "standard user cannot reach the agent's Docker API", path: "/containers/json"},
+	{name: "standard user cannot escape the Kubernetes API with dot segments", path: "/kubernetes/../browse/get?path=/etc/hostname"},
+	{name: "standard user cannot reach an agent route whose cleaned path is the Kubernetes API", path: "/browse/../kubernetes/api/v1/namespaces"},
+	{name: "admin reaches the Kubernetes API", admin: true, path: "/kubernetes/api/v1/namespaces", wantForwarded: true},
+	{name: "admin reaches agent routes", admin: true, path: "/browse/ls?path=/", wantForwarded: true},
+}
+
+// assertAgentRouteAccess sends every agentRouteAccessTests path through
+// roundTrip and checks it reaches the agent only when the caller may use it.
+// The subtests share roundTrip's transport, so they run one at a time.
+func assertAgentRouteAccess(t *testing.T, roundTrip func(*http.Request) (*http.Response, error)) {
+	t.Helper()
+
+	for _, test := range agentRouteAccessTests {
+		t.Run(test.name, func(t *testing.T) {
+			var forwarded atomic.Bool
+			agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwarded.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer agent.Close()
+
+			request := newStandardUserRequest(t, agent.URL+test.path)
+			if test.admin {
+				request = newAdminRequest(t, agent.URL+test.path)
+			}
+
+			resp, err := roundTrip(request)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			require.Equal(t, test.wantForwarded, forwarded.Load())
+			if !test.wantForwarded {
+				require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			}
 		})
 	}
 }

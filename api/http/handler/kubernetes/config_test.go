@@ -84,7 +84,6 @@ func TestBuildConfig_IssuesACredentialPerEnvironment(t *testing.T) {
 		require.Equal(t, endpoint.ID, parsed.EndpointID, "token reaches beyond its own environment")
 	}
 }
-}
 
 func TestIsSelfSignedCertificate(t *testing.T) {
 	t.Parallel()

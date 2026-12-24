@@ -130,6 +130,10 @@ func (b *GitMethodStackBuilder) prepare(ctx context.Context, payload *StackPaylo
 		var resolvedSrc *portainer.Source
 
 		if sourceID != 0 {
+			if err := workflows.CheckSourceUnchanged(tx, userContext, sourceID, &repoConfig); err != nil {
+				return err
+			}
+
 			s, err := tx.Source().Read(userContext, sourceID)
 			if err != nil {
 				return fmt.Errorf("failed to read source: %w", err)

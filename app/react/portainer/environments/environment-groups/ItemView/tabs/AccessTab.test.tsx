@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
@@ -119,6 +119,78 @@ describe('AccessTab', () => {
       expect(
         screen.queryByRole('button', { name: 'Remove new-user' })
       ).not.toBeInTheDocument();
+    });
+  });
+
+  test('sends the role selected when creating access', async () => {
+    const onUpdate = setupMocks({
+      users: [{ Id: 6, Username: 'new-user', Role: 2 }],
+    });
+    renderAccessTab();
+
+    await userEvent.click(
+      await screen.findByLabelText('Select user(s) and/or team(s)')
+    );
+    await userEvent.click(await screen.findByText('new-user'));
+    await userEvent.click(screen.getByLabelText('Role'));
+    expect(screen.queryByText('Operator')).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByText('Read-only user'));
+    await userEvent.click(
+      screen.getByRole('button', { name: /Create access/ })
+    );
+
+    await waitFor(() => {
+      expect(onUpdate).toHaveBeenCalledWith({
+        UserAccessPolicies: { 6: { RoleId: 4 } },
+        TeamAccessPolicies: {},
+      });
+    });
+  });
+
+  test('shows the stored roles and only updates the edited row', async () => {
+    const onUpdate = setupMocks({
+      group: {
+        ...mockGroup,
+        UserAccessPolicies: { 5: { RoleId: 2 }, 6: { RoleId: 0 } },
+        TeamAccessPolicies: { 5: { RoleId: 9 } },
+      },
+      users: [
+        { Id: 5, Username: 'helpdesk-user', Role: 2 },
+        { Id: 6, Username: 'default-user', Role: 2 },
+      ],
+      teams: [{ Id: 5, Name: 'unsupported-team' }],
+    });
+    server.use(
+      http.get('/api/roles', () =>
+        HttpResponse.json([
+          { Id: 2, Name: 'Helpdesk' },
+          { Id: 4, Name: 'Read-only user' },
+        ])
+      )
+    );
+    renderAccessTab();
+
+    const row = await screen.findByRole('row', { name: /helpdesk-user/ });
+    expect(within(row).getByText('Helpdesk')).toBeVisible();
+    expect(screen.getByText('Standard user (default)')).toBeVisible();
+    expect(screen.getByText('Unsupported role (read-only)')).toBeVisible();
+
+    await userEvent.click(within(row).getByRole('button', { name: 'Edit' }));
+    await userEvent.selectOptions(
+      await screen.findByTestId('role-select'),
+      'Read-only user'
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+    await waitFor(() => {
+      expect(onUpdate).toHaveBeenCalledWith({
+        UserAccessPolicies: { 5: { RoleId: 4 }, 6: { RoleId: 0 } },
+        TeamAccessPolicies: { 5: { RoleId: 9 } },
+      });
+    });
+    // the saved edit is dropped so a later update can't send it again
+    await waitFor(() => {
+      expect(screen.queryByTestId('role-select')).not.toBeInTheDocument();
     });
   });
 

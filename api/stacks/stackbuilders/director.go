@@ -2,10 +2,12 @@ package stackbuilders
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
+	"github.com/portainer/portainer/api/gitops/workflows"
 	"github.com/portainer/portainer/api/stacks/stackutils"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 
@@ -26,6 +28,14 @@ type stackBuildProcess interface {
 	postDeploy(ctx context.Context, stack *portainer.Stack) error
 }
 
+func prepareError(err error) *httperror.HandlerError {
+	if errors.Is(err, workflows.ErrSourceChanged) {
+		return httperror.Conflict("The source of the stack changed during the creation", err)
+	}
+
+	return httperror.InternalServerError("Failed to prepare stack", err)
+}
+
 // BuildAndAsyncDeploy executes the stack build process. It returns the created stack and any
 // error encountered during the process. The returned error is of type
 // *httperror.HandlerError, which could be an InternalServerError depending on
@@ -40,7 +50,7 @@ func BuildAndAsyncDeploy(ctx context.Context, dataStore dataservices.DataStore, 
 	defer func() { _ = builder.cleanUp() }()
 
 	if err := builder.prepare(ctx, payload, userID); err != nil {
-		return nil, httperror.InternalServerError("Failed to prepare stack", err)
+		return nil, prepareError(err)
 	}
 
 	stack, err := builder.saveStack()
@@ -73,7 +83,7 @@ func BuildAndDeploy(ctx context.Context, dataStore dataservices.DataStore, build
 	defer func() { _ = builder.cleanUp() }()
 
 	if err := builder.prepare(ctx, payload, userID); err != nil {
-		return nil, httperror.InternalServerError("Failed to prepare stack", err)
+		return nil, prepareError(err)
 	}
 
 	// Not tied to ctx: canceling on client disconnect could orphan cluster resources with no stack record.

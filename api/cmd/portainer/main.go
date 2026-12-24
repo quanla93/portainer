@@ -49,6 +49,7 @@ import (
 	"github.com/portainer/portainer/api/platform"
 	"github.com/portainer/portainer/api/scheduler"
 	"github.com/portainer/portainer/api/stacks/deployments"
+	rolepolicy "github.com/portainer/portainer/pkg/authorization"
 	"github.com/portainer/portainer/pkg/build"
 	"github.com/portainer/portainer/pkg/featureflags"
 	"github.com/portainer/portainer/pkg/fips"
@@ -166,6 +167,28 @@ func initDataStore(flags *portainer.CLIFlags, secretKey []byte, fileService port
 	return store
 }
 
+// warnRestrictedPolicies tells administrators how many access policies only allow read operations.
+// Databases that went through 1.21 hold the read-only role on every policy of that time.
+func warnRestrictedPolicies(tx dataservices.DataStoreTx) error {
+	endpoints, err := tx.Endpoint().Endpoints()
+	if err != nil {
+		return err
+	}
+
+	groups, err := tx.EndpointGroup().ReadAll()
+	if err != nil {
+		return err
+	}
+
+	if count := rolepolicy.CountRestrictedPolicies(endpoints, groups); count > 0 {
+		log.Warn().
+			Int("policy_count", count).
+			Msg("some environment and environment group access policies hold a role that is enforced as read-only, review them if users lost write access")
+	}
+
+	return nil
+}
+
 // checkDBSchemaServerVersionMatch checks if the server version matches the db scehma version
 func checkDBSchemaServerVersionMatch(dbStore dataservices.DataStore, serverVersion string, serverEdition int) bool {
 	v, err := dbStore.Version().Version()
@@ -193,7 +216,7 @@ func initJWTService(userSessionTimeout string, dataStore dataservices.DataStore)
 }
 
 func initDigitalSignatureService() portainer.DigitalSignatureService {
-	return crypto.NewECDSAService(os.Getenv("AGENT_SECRET"))
+	return crypto.NewAgentSignatureService(os.Getenv("AGENT_SECRET"))
 }
 
 func initSSLService(addr, certPath, keyPath string, fileService portainer.FileService, dataStore dataservices.DataStore, shutdownTrigger context.CancelFunc) (*ssl.Service, error) {
@@ -636,6 +659,10 @@ func buildServer(flags *portainer.CLIFlags, shutdownCtx context.Context, shutdow
 	}); err != nil {
 		log.Info().Err(err).
 			Msg("Error recovering stale deploying stacks")
+	}
+
+	if err := dataStore.ViewTx(warnRestrictedPolicies); err != nil {
+		log.Warn().Err(err).Msg("unable to check the roles of the environment access policies")
 	}
 
 	return &http.Server{

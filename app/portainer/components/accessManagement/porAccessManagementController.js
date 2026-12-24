@@ -29,35 +29,43 @@ class PorAccessManagementController {
     const oldTeamAccessPolicies = entity.TeamAccessPolicies;
 
     const accessPolicies = this.AccessService.generateAccessPolicies(oldUserAccessPolicies, oldTeamAccessPolicies, updatedUserAccesses, updatedTeamAccesses);
-    this.accessControlledEntity.UserAccessPolicies = accessPolicies.userAccessPolicies;
-    this.accessControlledEntity.TeamAccessPolicies = accessPolicies.teamAccessPolicies;
-    this.updateAccess();
+    return this.savePolicies(accessPolicies.userAccessPolicies, accessPolicies.teamAccessPolicies);
   }
 
   authorizeAccess() {
     const entity = this.accessControlledEntity;
     const oldUserAccessPolicies = entity.UserAccessPolicies;
     const oldTeamAccessPolicies = entity.TeamAccessPolicies;
-    const selectedRoleId = this.formValues.selectedRole.Id;
+    // registry access has no roles of its own
+    const selectedRoleId = this.entityType === 'registry' ? RoleTypes.UNSET : this.formValues.selectedRole.ID;
     const selectedUserAccesses = _.filter(this.formValues.multiselectOutput, (access) => access.Type === 'user');
     const selectedTeamAccesses = _.filter(this.formValues.multiselectOutput, (access) => access.Type === 'team');
 
     const accessPolicies = this.AccessService.generateAccessPolicies(oldUserAccessPolicies, oldTeamAccessPolicies, selectedUserAccesses, selectedTeamAccesses, selectedRoleId);
-    this.accessControlledEntity.UserAccessPolicies = accessPolicies.userAccessPolicies;
-    this.accessControlledEntity.TeamAccessPolicies = accessPolicies.teamAccessPolicies;
-    this.updateAccess();
+    return this.savePolicies(accessPolicies.userAccessPolicies, accessPolicies.teamAccessPolicies);
   }
 
   unauthorizeAccess(selectedAccesses) {
     const entity = this.accessControlledEntity;
-    const userAccessPolicies = entity.UserAccessPolicies;
-    const teamAccessPolicies = entity.TeamAccessPolicies;
+    const userAccessPolicies = { ...entity.UserAccessPolicies };
+    const teamAccessPolicies = { ...entity.TeamAccessPolicies };
     const selectedUserAccesses = _.filter(selectedAccesses, (access) => access.Type === 'user');
     const selectedTeamAccesses = _.filter(selectedAccesses, (access) => access.Type === 'team');
 
     _.forEach(selectedUserAccesses, (access) => delete userAccessPolicies[access.Id]);
     _.forEach(selectedTeamAccesses, (access) => delete teamAccessPolicies[access.Id]);
-    this.updateAccess();
+    return this.savePolicies(userAccessPolicies, teamAccessPolicies);
+  }
+
+  // updateAccess reloads the page on success and only notifies on failure, so the
+  // previous policies are put back to keep a failed change out of the next save
+  async savePolicies(userAccessPolicies, teamAccessPolicies) {
+    const entity = this.accessControlledEntity;
+    const { UserAccessPolicies, TeamAccessPolicies } = entity;
+
+    Object.assign(entity, { UserAccessPolicies: userAccessPolicies, TeamAccessPolicies: teamAccessPolicies });
+    await this.updateAccess();
+    Object.assign(entity, { UserAccessPolicies, TeamAccessPolicies });
   }
 
   isRoleLimitedToBE(role) {
@@ -93,7 +101,7 @@ class PorAccessManagementController {
       this.roles = _.orderBy(roles, 'Priority', 'asc');
       this.formValues = {
         multiselectOutput: [],
-        selectedRole: this.roles.find((role) => !this.isRoleLimitedToBE(role)),
+        selectedRole: this.roles.find((role) => role.ID === RoleTypes.STANDARD),
       };
 
       const data = await this.AccessService.accesses(entity, parent, this.roles);
