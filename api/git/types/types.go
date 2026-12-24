@@ -81,7 +81,7 @@ func RepoName(rawURL string) string {
 }
 
 // NormalizeURL returns a canonical form of rawURL for deduplication purposes:
-// scheme and host are lowercased, embedded credentials are removed, trailing
+// the scheme and the ASCII letters of the host are lowercased, embedded credentials are removed, trailing
 // slashes and the .git suffix are stripped from the path. If the scheme is
 // absent it defaults to https.
 func NormalizeURL(rawURL string) (string, error) {
@@ -91,11 +91,23 @@ func NormalizeURL(rawURL string) (string, error) {
 	}
 
 	u.Scheme = strings.ToLower(cmp.Or(u.Scheme, "https"))
-	u.Host = strings.ToLower(u.Host)
+	u.Host = lowerASCII(u.Host)
 	u.User = nil
 	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
 
 	return u.String(), nil
+}
+
+// lowerASCII lowercases only A-Z. strings.ToLower also maps some other letters to ASCII ones, for
+// example U+0130 to "i", which would make different hosts equal.
+func lowerASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+
+		return r
+	}, s)
 }
 
 // SanitizeURL strips any userinfo (username/password) embedded in rawURL,

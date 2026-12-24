@@ -39,6 +39,8 @@ func TestSourcePasswordRequiredWhenConnectionChanges(t *testing.T) {
 	}{
 		{name: "other URL", payload: GitSourceUpdatePayload{URL: new(otherURL)}, wantRefused: true},
 		{name: "other URL, new username only", payload: GitSourceUpdatePayload{URL: new(otherURL), Authentication: auth(new("bob"), nil)}, wantRefused: true},
+		{name: "other host, non-ASCII letter", payload: GitSourceUpdatePayload{URL: new("https://g\u0130thub.com/org/repo")}, wantRefused: true},
+		{name: "other host, encoded non-ASCII letter", payload: GitSourceUpdatePayload{URL: new("https://g%C4%B0thub.com/org/repo")}, wantRefused: true},
 		{name: "other scheme", payload: GitSourceUpdatePayload{URL: new("http://github.com/org/repo")}, wantRefused: true},
 		{name: "other port", payload: GitSourceUpdatePayload{URL: new("https://github.com:8443/org/repo")}, wantRefused: true},
 		{name: "TLS verification turned off", payload: GitSourceUpdatePayload{TLSSkipVerify: new(true)}, wantRefused: true},
