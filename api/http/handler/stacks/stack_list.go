@@ -144,6 +144,15 @@ func (handler *Handler) redactWebhooks(
 				if canManage, err = handler.userCanManageStacks(securityContext, &endpoints[endpointIdx]); err != nil {
 					return err
 				}
+
+				if canManage {
+					readOnly, err := handler.isReadOnlyOnEndpoint(securityContext, stack.EndpointID)
+					if err != nil {
+						return err
+					}
+
+					canManage = !readOnly
+				}
 			}
 
 			canManageByEndpoint[stack.EndpointID] = canManage
@@ -155,6 +164,48 @@ func (handler *Handler) redactWebhooks(
 	}
 
 	return nil
+}
+
+// redactWebhook clears the webhook of a stack in an environment where the user's role is read-only
+func (handler *Handler) redactWebhook(securityContext *security.RestrictedRequestContext, stack *portainer.Stack, endpoint *portainer.Endpoint) error {
+	if securityContext.IsAdmin || endpoint == nil || stack.AutoUpdate == nil || stack.AutoUpdate.Webhook == "" {
+		return nil
+	}
+
+	readOnly, err := handler.isReadOnlyOnEndpoint(securityContext, endpoint.ID)
+	if err != nil {
+		return err
+	}
+
+	if readOnly {
+		stack.AutoUpdate.Webhook = ""
+	}
+
+	return nil
+}
+
+// isReadOnlyOnEndpoint reads the environment again because a filtered environment has no user
+// access policies left, which would resolve to the wrong role
+func (handler *Handler) isReadOnlyOnEndpoint(securityContext *security.RestrictedRequestContext, endpointID portainer.EndpointID) (bool, error) {
+	var readOnly bool
+
+	err := handler.DataStore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		endpoint, err := tx.Endpoint().Endpoint(endpointID)
+		if err != nil {
+			return err
+		}
+
+		group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+		if err != nil {
+			return err
+		}
+
+		readOnly = security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, endpoint, group)
+
+		return nil
+	})
+
+	return readOnly, err
 }
 
 // filterStacks refines a collection of Stack instances using specified criteria.

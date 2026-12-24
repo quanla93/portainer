@@ -224,6 +224,10 @@ func (bouncer *RequestBouncer) AuthorizedEndpointOperationTx(tx dataservices.Dat
 		return httperrors.ErrEndpointAccessDenied
 	}
 
+	if IsEndpointReadOnly(tokenData.ID, memberships, endpoint, group) && !isReadOnlyRequest(r) {
+		return ErrRoleReadOnly
+	}
+
 	return nil
 }
 

@@ -183,7 +183,10 @@ func (handler *Handler) RegistryAccess(next http.Handler) http.Handler {
 
 		// Check if user has access to this registry
 		hasAccess, _, err := handler.userHasRegistryAccess(r, registry)
-		if err != nil {
+		if errors.Is(err, security.ErrRoleReadOnly) || errors.Is(err, httperrors.ErrEndpointAccessDenied) {
+			httperror.WriteError(w, http.StatusForbidden, "Permission denied to access environment", err)
+			return
+		} else if err != nil {
 			httperror.WriteError(w, http.StatusInternalServerError, "Unable to retrieve info from request context", err)
 			return
 		}

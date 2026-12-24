@@ -98,6 +98,10 @@ func (handler *Handler) stackInspect(w http.ResponseWriter, r *http.Request) *ht
 		}
 	}
 
+	if err := handler.redactWebhook(securityContext, stack, endpoint); err != nil {
+		return httperror.InternalServerError("Unable to verify the user role on the environment", err)
+	}
+
 	userContext := source.NewUserContext(securityContext.User, securityContext.UserMemberships)
 	resp, err := newStackResponse(handler.DataStore, userContext, stack)
 	if err != nil {

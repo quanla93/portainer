@@ -96,3 +96,79 @@ func TestResourceControlUpdateTransitions(t *testing.T) {
 	require.Equal(t, http.StatusOK, update(publicRCID, true, false))
 	require.False(t, isPublic(publicRCID))
 }
+
+func TestResourceControlUpdateFollowsTheEnvironmentRole(t *testing.T) {
+	t.Parallel()
+
+	const (
+		readOnlyID portainer.EndpointID = 1
+		writableID portainer.EndpointID = 2
+		otherID    portainer.EndpointID = 3
+	)
+
+	for _, tc := range []struct {
+		name       string
+		resourceID string
+		rcType     portainer.ResourceControlType
+		roles      map[portainer.EndpointID]portainer.RoleID
+		isAdmin    bool
+		want       int
+	}{
+		{name: "container, read-only everywhere", resourceID: "web", rcType: portainer.ContainerResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, otherID: 2}, want: http.StatusForbidden},
+		{name: "container, standard on one environment", resourceID: "web", rcType: portainer.ContainerResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusOK},
+		{name: "container, role unset", resourceID: "web", rcType: portainer.ContainerResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 0}, want: http.StatusOK},
+		{name: "container, no environment", resourceID: "web", rcType: portainer.ContainerResourceControl, want: http.StatusOK},
+		{name: "stack on the read-only environment", resourceID: "1_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusForbidden},
+		{name: "stack on the writable environment", resourceID: "2_my_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4, writableID: 3}, want: http.StatusOK},
+		{name: "stack without an environment", resourceID: "web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 3}, want: http.StatusForbidden},
+		{name: "stack on a deleted environment, read-only elsewhere", resourceID: "9_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, want: http.StatusForbidden},
+		{name: "stack on a deleted environment, standard elsewhere", resourceID: "9_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{writableID: 3}, want: http.StatusOK},
+		{name: "administrator with a read-only policy", resourceID: "1_web", rcType: portainer.StackResourceControl, roles: map[portainer.EndpointID]portainer.RoleID{readOnlyID: 4}, isAdmin: true, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, ds := datastore.MustNewTestStore(t, true, false)
+
+			require.NoError(t, ds.UpdateTx(func(tx dataservices.DataStoreTx) error {
+				group := &portainer.EndpointGroup{Name: "group"}
+				if err := tx.EndpointGroup().Create(group); err != nil {
+					return err
+				}
+
+				for _, id := range []portainer.EndpointID{readOnlyID, writableID, otherID} {
+					endpoint := &portainer.Endpoint{ID: id, GroupID: group.ID}
+					if roleID, ok := tc.roles[id]; ok {
+						endpoint.UserAccessPolicies = portainer.UserAccessPolicies{ownerUserID: {RoleID: roleID}}
+					}
+
+					if err := tx.Endpoint().Create(endpoint); err != nil {
+						return err
+					}
+				}
+
+				return tx.ResourceControl().Create(&portainer.ResourceControl{
+					ID: privateRCID, ResourceID: tc.resourceID, Type: tc.rcType,
+					UserAccesses: []portainer.UserResourceAccess{{UserID: ownerUserID, AccessLevel: portainer.ReadWriteAccessLevel}},
+				})
+			}))
+
+			resourceControls, err := ds.ResourceControl().ReadAll()
+			require.NoError(t, err)
+			require.Len(t, resourceControls, 1)
+
+			id := strconv.Itoa(int(resourceControls[0].ID))
+			r := httptest.NewRequest(http.MethodPut, "/resource_controls/"+id, strings.NewReader(`{"Public": true}`))
+			r = mux.SetURLVars(r, map[string]string{"id": id})
+			r = r.WithContext(security.StoreRestrictedRequestContext(r, &security.RestrictedRequestContext{IsAdmin: tc.isAdmin, UserID: ownerUserID}))
+
+			rr := httptest.NewRecorder()
+			code := rr.Code
+			if httpErr := (&Handler{DataStore: ds}).resourceControlUpdate(rr, r); httpErr != nil {
+				code = httpErr.StatusCode
+			}
+
+			require.Equal(t, tc.want, code)
+		})
+	}
+}

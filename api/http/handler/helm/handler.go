@@ -41,7 +41,8 @@ func NewHandler(bouncer security.BouncerService, dataStore dataservices.DataStor
 	}
 
 	h.Use(middlewares.WithEndpoint(dataStore.Endpoint(), "id"),
-		bouncer.AuthenticatedAccess)
+		bouncer.AuthenticatedAccess,
+		middlewares.CheckEndpointAuthorization(bouncer))
 
 	// `helm list -o json`
 	h.Handle("/{id}/kubernetes/helm",

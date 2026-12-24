@@ -22,15 +22,12 @@ func Test_userEffectiveAccess(t *testing.T) {
 	_, store := datastore.MustNewTestStore(t, true, true)
 
 	const (
-		standardRoleID portainer.RoleID = 1
+		adminRoleID    portainer.RoleID = 1
 		helpdeskRoleID portainer.RoleID = 2
 		teamID         portainer.TeamID = 100
 		groupID                         = portainer.EndpointGroupID(10)
 		envID                           = portainer.EndpointID(200)
 	)
-
-	require.NoError(t, store.Role().Create(&portainer.Role{ID: standardRoleID, Name: "Standard user", Priority: 1}))
-	require.NoError(t, store.Role().Create(&portainer.Role{ID: helpdeskRoleID, Name: "Helpdesk", Priority: 5}))
 
 	require.NoError(t, store.EndpointGroup().Create(&portainer.EndpointGroup{ID: groupID, Name: "production"}))
 	require.NoError(t, store.Team().Create(&portainer.Team{ID: teamID, Name: "devs"}))
@@ -50,7 +47,7 @@ func Test_userEffectiveAccess(t *testing.T) {
 		ID:                 envID,
 		Name:               "env-1",
 		GroupID:            groupID,
-		UserAccessPolicies: portainer.UserAccessPolicies{targetUser.ID: {RoleID: standardRoleID}},
+		UserAccessPolicies: portainer.UserAccessPolicies{targetUser.ID: {RoleID: adminRoleID}},
 		TeamAccessPolicies: portainer.TeamAccessPolicies{teamID: {RoleID: helpdeskRoleID}},
 	}))
 
@@ -80,7 +77,8 @@ func Test_userEffectiveAccess(t *testing.T) {
 		require.NoError(t, json.Unmarshal(body, &resp))
 		is.Len(resp, 1)
 		is.Equal(envID, resp[0].EndpointID)
-		is.Equal(standardRoleID, resp[0].RoleID)
+		is.Equal(adminRoleID, resp[0].RoleID)
+		is.Equal("Environment administrator", resp[0].RoleName)
 	})
 
 	t.Run("user can inspect themselves", func(t *testing.T) {

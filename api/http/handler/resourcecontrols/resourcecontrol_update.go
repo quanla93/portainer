@@ -3,6 +3,9 @@ package resourcecontrols
 import (
 	"errors"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
@@ -93,6 +96,17 @@ func updateResourceControlTx(tx dataservices.DataStoreTx, resourceControlID port
 		return nil, httperror.Forbidden("Permission denied to access the resource control", httperrors.ErrResourceAccessDenied)
 	}
 
+	if !securityContext.IsAdmin {
+		readOnly, err := isReadOnlyForResource(tx, resourceControl, securityContext)
+		if err != nil {
+			return nil, httperror.InternalServerError("Unable to verify the user role on the environment", err)
+		}
+
+		if readOnly {
+			return nil, httperror.Forbidden("Permission denied to update the resource control", security.ErrRoleReadOnly)
+		}
+	}
+
 	if resourceControl.Public && !payload.Public && !securityContext.IsAdmin {
 		return nil, httperror.Forbidden("Permission denied to make the resource control non-public", httperrors.ErrResourceAccessDenied)
 	}
@@ -129,4 +143,56 @@ func updateResourceControlTx(tx dataservices.DataStoreTx, resourceControlID port
 	}
 
 	return resourceControl, nil
+}
+
+// isReadOnlyForResource reports whether the user's role forbids changing who can access the resource.
+// Only stacks record their environment. For any other resource, or when that environment is gone, the
+// user must be read-only on every environment they can access.
+func isReadOnlyForResource(tx dataservices.DataStoreTx, resourceControl *portainer.ResourceControl, securityContext *security.RestrictedRequestContext) (bool, error) {
+	if resourceControl.Type == portainer.StackResourceControl {
+		// See stackutils.ResourceControlID
+		prefix, _, _ := strings.Cut(resourceControl.ResourceID, "_")
+
+		endpointID, err := strconv.Atoi(prefix)
+		if err != nil {
+			return true, nil
+		}
+
+		endpoint, err := tx.Endpoint().Endpoint(portainer.EndpointID(endpointID))
+		if err == nil {
+			group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+			if err != nil {
+				return false, err
+			}
+
+			return security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, endpoint, group), nil
+		} else if !tx.IsErrObjectNotFound(err) {
+			return false, err
+		}
+	}
+
+	endpoints, err := tx.Endpoint().Endpoints()
+	if err != nil {
+		return false, err
+	}
+
+	groups, err := tx.EndpointGroup().ReadAll()
+	if err != nil {
+		return false, err
+	}
+
+	accessibleIDs := security.AccessibleEndpointIDs(endpoints, groups, securityContext)
+
+	for i := range endpoints {
+		if !accessibleIDs.Contains(endpoints[i].ID) {
+			continue
+		}
+
+		groupIdx := slices.IndexFunc(groups, func(g portainer.EndpointGroup) bool { return g.ID == endpoints[i].GroupID })
+		if !security.IsEndpointReadOnly(securityContext.UserID, securityContext.UserMemberships, &endpoints[i], &groups[groupIdx]) {
+			return false, nil
+		}
+	}
+
+	return len(accessibleIDs) > 0, nil
 }

@@ -159,7 +159,6 @@ func (server *Server) Start(ctx context.Context) error {
 	backupHandler.SetupToken = server.SetupToken
 
 	var roleHandler = roles.NewHandler(requestBouncer)
-	roleHandler.DataStore = server.DataStore
 
 	var customTemplatesHandler = customtemplates.NewHandler(requestBouncer, server.DataStore, server.FileService, server.GitService)
 

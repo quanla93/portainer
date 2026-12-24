@@ -66,7 +66,7 @@ func (handler *Handler) listRegistries(tx dataservices.DataStoreTx, r *http.Requ
 	}
 
 	if err := handler.requestBouncer.AuthorizedEndpointOperationTx(tx, r, endpoint); err != nil {
-		if errors.Is(err, httperrors.ErrEndpointAccessDenied) {
+		if errors.Is(err, httperrors.ErrEndpointAccessDenied) || errors.Is(err, security.ErrRoleReadOnly) {
 			return nil, httperror.Forbidden("User is not authorized to access the environment", err)
 		}
 
