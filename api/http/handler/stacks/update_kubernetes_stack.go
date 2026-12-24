@@ -106,7 +106,9 @@ func (handler *Handler) updateKubernetesStack(tx dataservices.DataStoreTx, r *ht
 			gitConfig.Authentication = nil
 		}
 
-		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); err != nil {
+		if err := saveStackGitConfig(tx, userContext, stack.WorkflowID, stack.ID, sourceID, 0, gitConfig); errors.Is(err, source.ErrNotEnoughPermission) {
+			return nil, nil, httperror.Forbidden("Not enough permissions to update the source of the stack", err)
+		} else if err != nil {
 			return nil, nil, httperror.InternalServerError("Unable to update source git config", err)
 		}
 

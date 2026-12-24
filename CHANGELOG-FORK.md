@@ -9,6 +9,8 @@ This file tracks changes specific to the `quanla93/portainer` CE fork. Upstream 
 - Integrated the upstream Portainer `2.45.6` source tag. See the [official Portainer 2.45.6 release notes](https://github.com/portainer/portainer/releases/tag/2.45.6) for upstream changes.
 - Environment roles are now enforced by the server. Users with the helpdesk or read-only role, or with an unknown role ID, can only read on the environments where they hold that role. Changes, container and pod consoles, and container exports are refused with HTTP 403 on the Docker, Kubernetes and Azure proxies, stacks, websockets and Helm.
 - Environment administrator has the same access as standard user. Helpdesk is read-only on the resources assigned to the user. Portainer administrators are not affected.
+- Changing the URL, credentials or polling interval of a git source now requires access to everything that uses it. Users who are not administrators must be the author of every stack and custom template that uses the source, with write access to the environments of those stacks. Renaming a source is not affected.
+- Automatic updates, from polling or a webhook, are skipped for stacks whose author has a restricted role on the environment. The running stack is left as it is and the server logs a warning.
 - The server logs a warning at startup when existing access policies use a restricted role.
 
 ### Fixes
@@ -22,6 +24,8 @@ This file tracks changes specific to the `quanla93/portainer` CE fork. Upstream 
 - Users with role 2 (helpdesk), role 4 (read-only) or an unknown role ID lose write access. Review the access policies of environments and environment groups before upgrading.
 - Policies saved from the environment access page were stored without a role. They keep the same access as standard user until you reassign them; open the page and choose a role for each user and team.
 - OAuth mapping rules now match the whole value. Replace a partial rule such as `admins` with `.*admins`.
+- Automatic updates stop for stacks whose author, the last user who changed the stack, has role 2, role 4 or an unknown role ID. To resume them, a user with write access must save or redeploy the stack.
+- Users who share a git source with other users can no longer change it. Ask an administrator, or use a separate source.
 - A missing or empty OAuth claim removes the user from mapped teams at the next login. Check that your provider sends the claim.
 - Users must log in again after the upgrade.
 - Upgrade Portainer agents to `2.45.5` or later.

@@ -9,6 +9,7 @@ import (
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/dataservices/source"
 	gittypes "github.com/portainer/portainer/api/git/types"
+	"github.com/portainer/portainer/api/gitops/workflows"
 	"github.com/portainer/portainer/api/http/security"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 	"github.com/portainer/portainer/pkg/libhttp/request"
@@ -52,6 +53,7 @@ func (payload *GitSourceUpdatePayload) Validate(_ *http.Request) error {
 // @id GitOpsSourcesUpdateGit
 // @summary Update a Git source
 // @description Updates an existing GitOps source backed by a Git repository.
+// @description Except to change the name, a user who is not an administrator must be the author of every stack and custom template that uses the source, with write access to the environments of the stacks.
 // @description **Access policy**: authenticated
 // @tags gitops
 // @security ApiKeyAuth
@@ -94,6 +96,12 @@ func (h *Handler) gitSourceUpdate(w http.ResponseWriter, r *http.Request) *httpe
 
 		if src, err = tx.Source().Read(userContext, sourceID); err != nil {
 			return err
+		}
+
+		if payload != (GitSourceUpdatePayload{Name: payload.Name}) {
+			if err := workflows.CheckSourceUpdateAccess(tx, userContext, sourceID, nil); err != nil {
+				return err
+			}
 		}
 
 		if err := ApplyGitSourceChanges(src, payload); err != nil {

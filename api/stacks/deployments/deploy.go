@@ -17,6 +17,7 @@ import (
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/scheduler"
 	"github.com/portainer/portainer/api/stacks/stackutils"
+	"github.com/portainer/portainer/pkg/authorization"
 
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
@@ -106,6 +107,18 @@ func redeployWhenChanged(ctx context.Context, stack *portainer.Stack, deployer S
 		return &StackAuthorMissingErr{int(stack.ID), author}
 	}
 
+	if roleID, restricted, err := authorRestrictedRole(datastore, user, endpoint); err != nil {
+		return errors.WithMessagef(err, "failed to resolve the role of the author of the stack %v", stack.ID)
+	} else if restricted {
+		log.Warn().
+			Int("stack_id", int(stack.ID)).
+			Int("endpoint_id", int(stack.EndpointID)).
+			Int("role_id", int(roleID)).
+			Msg("skipping the automatic update of a stack, the role of its author on the environment is read-only")
+
+		return nil
+	}
+
 	if !isEnvironmentOnline(endpoint) {
 		return nil
 	}
@@ -126,6 +139,42 @@ func redeployWhenChanged(ctx context.Context, stack *portainer.Stack, deployer S
 	}
 
 	return redeployWhenChangedSecondStage(ctx, stack, deployer, datastore, gitService, fileService, user, endpoint)
+}
+
+// authorRestrictedRole returns the role of the stack author on the environment when that role only
+// allows read operations. An author without any access policy is not reported.
+func authorRestrictedRole(datastore dataservices.DataStore, user *portainer.User, endpoint *portainer.Endpoint) (portainer.RoleID, bool, error) {
+	if user.Role == portainer.AdministratorRole {
+		return 0, false, nil
+	}
+
+	var access *authorization.ResolvedAccess
+	if err := datastore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		memberships, err := tx.TeamMembership().TeamMembershipsByUserID(user.ID)
+		if err != nil {
+			return err
+		}
+
+		// A missing group has no policies, the ones of the environment still apply
+		group, err := tx.EndpointGroup().Read(endpoint.GroupID)
+		if tx.IsErrObjectNotFound(err) {
+			group = &portainer.EndpointGroup{}
+		} else if err != nil {
+			return err
+		}
+
+		access = authorization.ResolveEffectiveAccess(user.ID, endpoint, group, memberships)
+
+		return nil
+	}); err != nil {
+		return 0, false, err
+	}
+
+	if access == nil || !authorization.IsRestricted(access) {
+		return 0, false, nil
+	}
+
+	return access.Role.ID, true, nil
 }
 
 func redeployWhenChangedSecondStage(

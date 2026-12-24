@@ -241,7 +241,9 @@ func FindOrCreateGitSource(tx gitSourceStore, userContext source.UserContext, sr
 // SaveWorkflowGitConfig persists URL/auth/TLS on the Source and ref/path/hash on the Artifact
 // matched by matchArtifact. When the URL changes, an existing or new Source is located via
 // FindOrCreateGitSource and the Workflow's SourceID is updated atomically alongside the Artifact fields.
-func SaveWorkflowGitConfig(tx gitSourceStore, userContext source.UserContext, workflowID portainer.WorkflowID, matchArtifact func(portainer.Artifact) bool, oldSourceID portainer.SourceID, cfg *gittypes.RepoConfig) error {
+// Changing the Source in place also requires access to everything else that uses it; the caller must have
+// authorized the user on the matched Artifact.
+func SaveWorkflowGitConfig(tx dataservices.DataStoreTx, userContext source.UserContext, workflowID portainer.WorkflowID, matchArtifact func(portainer.Artifact) bool, oldSourceID portainer.SourceID, cfg *gittypes.RepoConfig) error {
 	src, err := tx.Source().Read(userContext, oldSourceID)
 	if err != nil {
 		return fmt.Errorf("failed to read source: %w", err)
@@ -269,6 +271,10 @@ func SaveWorkflowGitConfig(tx gitSourceStore, userContext source.UserContext, wo
 
 		newSourceID = newSrc.ID
 	} else if !gitAuthEqual(cfg.Authentication, src.Git.Authentication) || cfg.TLSSkipVerify != src.Git.TLSSkipVerify {
+		if err := CheckSourceUpdateAccess(tx, userContext, src.ID, matchArtifact); err != nil {
+			return err
+		}
+
 		src.Git.Authentication = cfg.Authentication
 		src.Git.TLSSkipVerify = cfg.TLSSkipVerify
 
