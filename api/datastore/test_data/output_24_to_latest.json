@@ -1,6 +1,7 @@
 {
   "allowlist": null,
   "api_key": null,
+  "backup_history": null,
   "customtemplates": null,
   "dockerhub": [
     {
@@ -637,14 +638,29 @@
       "AuthorizationURI": "",
       "ClientID": "",
       "DefaultTeamID": 0,
+      "HideInternalAuth": false,
       "KubeSecretKey": null,
       "LogoutURI": "",
       "OAuthAutoCreateUsers": false,
+      "OAuthAutoMapTeamMemberships": false,
       "RedirectURI": "",
       "ResourceURI": "",
       "SSO": false,
       "Scopes": "",
+      "TeamMemberships": {
+        "OAuthClaimMappings": null,
+        "OAuthClaimName": ""
+      },
       "UserIdentifier": ""
+    },
+    "S3BackupSettings": {
+      "accessKeyID": "",
+      "bucketName": "",
+      "cronRule": "",
+      "password": "",
+      "region": "",
+      "s3CompatibleHost": "",
+      "secretAccessKey": ""
     },
     "SnapshotInterval": "5m",
     "TemplatesURL": "",
@@ -887,6 +903,7 @@
       },
       "TokenIssueAt": 0,
       "UseCache": false,
+      "UserHasPassword": false,
       "Username": "admin"
     },
     {
@@ -917,6 +934,7 @@
       },
       "TokenIssueAt": 0,
       "UseCache": false,
+      "UserHasPassword": false,
       "Username": "prabhat"
     }
   ],

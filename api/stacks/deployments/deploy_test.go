@@ -331,7 +331,7 @@ func Test_redeployWhenChangedSecondStage_FailsWhenGitSourceHasNoGitConfig(t *tes
 	err = store.Stack().Create(stack)
 	require.NoError(t, err, "failed to create a test stack")
 
-	err = redeployWhenChangedSecondStage(t.Context(), stack, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), admin, endpoint)
+	err = redeployWhenChangedSecondStage(t.Context(), stack, noopDeployer{}, store, testhelpers.NewGitService(nil, "newHash"), nil, admin, endpoint)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "has a git source with no git configuration")
 }
