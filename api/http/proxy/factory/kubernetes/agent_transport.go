@@ -1,13 +1,17 @@
 package kubernetes
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/crypto"
 	"github.com/portainer/portainer/api/dataservices"
+	"github.com/portainer/portainer/api/http/proxy/factory/dockerhub"
+	"github.com/portainer/portainer/api/http/proxy/factory/utils"
 	"github.com/portainer/portainer/api/kubernetes/cli"
+	"github.com/portainer/portainer/pkg/agentidentity"
 	"github.com/portainer/portainer/pkg/fips"
 	"github.com/portainer/portainer/pkg/libhttp/ssrf"
 )
@@ -48,16 +52,25 @@ func (transport *agentTransport) RoundTrip(request *http.Request) (*http.Respons
 }
 
 func (transport *agentTransport) roundTrip(request *http.Request, fipsMode bool) (*http.Response, error) {
-	token, err := transport.getRoundTripToken(request, transport.tokenManager)
+	allowed, err := transport.isAgentRouteAllowed(request)
 	if err != nil {
 		return nil, err
 	}
 
-	request.Header.Set(portainer.PortainerAgentKubernetesSATokenHeader, token)
+	if !allowed {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	identity, err := transport.getRoundTripIdentity(request)
+	if err != nil {
+		return nil, err
+	}
 
 	if strings.HasPrefix(request.URL.Path, "/v2") {
-		err := decorateAgentRequest(request, transport.dataStore)
-		if err != nil {
+		err := decorateAgentRequest(request, transport.dataStore, transport.k8sClientFactory, transport.endpoint.ID)
+		if errors.Is(err, dockerhub.ErrRegistryAccessDenied) {
+			return utils.WriteAccessDeniedResponse()
+		} else if err != nil {
 			return nil, err
 		}
 	}
@@ -74,7 +87,7 @@ func (transport *agentTransport) roundTrip(request *http.Request, fipsMode bool)
 		request.Header.Set(portainer.PortainerAgentSignatureHeader, signature)
 	}
 
-	response, err := transport.baseTransport.RoundTrip(request)
+	response, err := agentidentity.NewTransport(identity, transport.signatureService, transport.baseTransport).RoundTrip(request)
 	if err != nil {
 		return response, err
 	}

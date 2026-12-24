@@ -18,6 +18,8 @@ import (
 	"github.com/pkg/errors"
 )
 
+const allProfilesWildcard = "*"
+
 type StackFileValidationConfig struct {
 	Content          []byte
 	SecuritySettings *portainer.EndpointSecuritySettings
@@ -26,9 +28,10 @@ type StackFileValidationConfig struct {
 	ProjectPath      string
 	StackName        string
 	DockerClient     *dockerclient.Client
+	NetworkAccess    *NetworkAccess
 }
 
-func IsValidStackFile(config StackFileValidationConfig) error {
+func IsValidStackFile(ctx context.Context, config StackFileValidationConfig) error {
 	composeConfigDetails := composetypes.ConfigDetails{
 		ConfigFiles: []composetypes.ConfigFile{{Content: config.Content}},
 		Environment: config.Env,
@@ -46,7 +49,9 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 
 		// `include` has its own env_file resolution that reads files directly
 		// from disk, bypassing ResourceLoaders entirely, so it can't be safely
-		// contained by restrictedResourceLoader below. Disable it outright.
+		// contained by restrictedResourceLoader below. Skipping it here keeps
+		// the loader from reading included files. checkIncludeDisabled called
+		// below rejects the file.
 		o.SkipInclude = true
 
 		o.ResourceLoaders = append(o.ResourceLoaders, restrictedResourceLoader{
@@ -55,11 +60,24 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 		})
 	}
 
-	loadOptions := []func(*composeloader.Options){composeloader.WithSkipValidation, setProjectName, restrictResourceLoading}
+	// The deployer activates profiles from COMPOSE_PROFILES in the stack env,
+	// so every service has to be validated regardless of its profile.
+	allProfiles := composeloader.WithProfiles([]string{allProfilesWildcard})
+
+	loadOptions := []func(*composeloader.Options){
+		composeloader.WithSkipValidation,
+		allProfiles,
+		setProjectName,
+		restrictResourceLoading,
+	}
 
 	if !config.SecuritySettings.AllowBindMountsForRegularUsers {
-		dict, err := composeloader.LoadModelWithContext(context.Background(), composeConfigDetails, loadOptions...)
+		dict, err := composeloader.LoadModelWithContext(ctx, composeConfigDetails, loadOptions...)
 		if err != nil {
+			return err
+		}
+
+		if err := checkIncludeDisabled(dict); err != nil {
 			return err
 		}
 
@@ -68,7 +86,7 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 		}
 	}
 
-	composeConfig, err := composeloader.LoadWithContext(context.Background(), composeConfigDetails, loadOptions...)
+	composeConfig, err := composeloader.LoadWithContext(ctx, composeConfigDetails, loadOptions...)
 	if err != nil {
 		return err
 	}
@@ -83,7 +101,7 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 				return fmt.Errorf("volume %q: unable to verify bind-mount status without a Docker client", volumeKey)
 			}
 
-			isBind, err := docker.InspectVolumeIsBindMount(context.Background(), config.DockerClient, volumeConfig.Name)
+			isBind, err := docker.InspectVolumeIsBindMount(ctx, config.DockerClient, volumeConfig.Name)
 			if err != nil {
 				return err
 			}
@@ -107,8 +125,12 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 	}
 
 	for _, service := range composeConfig.Services {
+		if service.Provider != nil {
+			return fmt.Errorf("service %q: provider services are not supported", service.Name)
+		}
+
 		if !config.SecuritySettings.AllowBindMountsForRegularUsers {
-			if len(service.VolumesFrom) > 0 {
+			if len(service.VolumesFrom) > 0 || service.UseAPISocket {
 				return errors.New("bind-mount disabled for non administrator users")
 			}
 
@@ -157,7 +179,7 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 			return errors.New("pid host disabled for non administrator users")
 		}
 
-		if !config.SecuritySettings.AllowDeviceMappingForRegularUsers && len(service.Devices) > 0 {
+		if !config.SecuritySettings.AllowDeviceMappingForRegularUsers && requestsHostDevices(service) {
 			return errors.New("device mapping disabled for non administrator users")
 		}
 
@@ -174,7 +196,62 @@ func IsValidStackFile(config StackFileValidationConfig) error {
 		}
 	}
 
-	return nil
+	return authorizeStackNetworks(ctx, composeConfig, config)
+}
+
+func requestsHostDevices(service composetypes.ServiceConfig) bool {
+	if len(service.Devices) > 0 || len(service.DeviceCgroupRules) > 0 || len(service.Gpus) > 0 {
+		return true
+	}
+
+	return service.Deploy != nil && service.Deploy.Resources.Reservations != nil && len(service.Deploy.Resources.Reservations.Devices) > 0
+}
+
+func authorizeStackNetworks(ctx context.Context, project *composetypes.Project, config StackFileValidationConfig) error {
+	if config.NetworkAccess != nil && config.NetworkAccess.Unrestricted {
+		return nil
+	}
+
+	var existingNetworks, stackNetworks []string
+
+	for _, net := range project.Networks {
+		if net.External {
+			existingNetworks = append(existingNetworks, net.Name)
+
+			continue
+		}
+
+		stackNetworks = append(stackNetworks, net.Name)
+	}
+
+	for _, service := range project.Services {
+		existingNetworks = append(existingNetworks, service.NetworkMode)
+
+		if service.Build != nil {
+			existingNetworks = append(existingNetworks, service.Build.Network)
+		}
+	}
+
+	existingNetworks = ReferencedNetworkNames(existingNetworks)
+	stackNetworks = ReferencedNetworkNames(stackNetworks)
+
+	if len(existingNetworks) == 0 && len(stackNetworks) == 0 {
+		return nil
+	}
+
+	if config.NetworkAccess == nil {
+		return errors.New("unable to verify network access without network access information")
+	}
+
+	if config.DockerClient == nil {
+		return errors.New("unable to verify network access without a Docker client")
+	}
+
+	if err := config.NetworkAccess.AuthorizeNetworks(ctx, config.DockerClient, existingNetworks, false); err != nil {
+		return err
+	}
+
+	return config.NetworkAccess.AuthorizeNetworks(ctx, config.DockerClient, stackNetworks, true)
 }
 
 func checkBuildContextSource(name, buildContext, projectPath string) error {
@@ -202,6 +279,14 @@ func checkDockerfileSource(name, buildContext, dockerfile, projectPath string) e
 	}
 
 	return checkFileObjectSource("build dockerfile", name, dockerfile, projectPath)
+}
+
+func checkIncludeDisabled(dict map[string]any) error {
+	if _, ok := dict["include"]; ok {
+		return errors.New("include is disabled for non administrator users")
+	}
+
+	return nil
 }
 
 func checkEnvAndLabelFileSources(dict map[string]any, projectPath string) error {
@@ -242,7 +327,7 @@ func toAnySlice(v any) []any {
 }
 
 // restrictedResourceLoader intercepts compose-go's resolution of `extends.file`
-// references (`include` is disabled outright, see SkipInclude above). The
+// references (`include` is rejected outright, see checkIncludeDisabled). The
 // extended file is read and merged into the compose model while the file is
 // being parsed, before any of the checks above ever run, so it is blocked
 // here instead: at the point compose-go resolves the path to a local file,
@@ -353,7 +438,12 @@ func checkComposeFileURLs(ctx context.Context, content []byte, env map[string]st
 		WorkingDir:  workingDir,
 	}
 
-	composeConfig, err := composeloader.LoadWithContext(ctx, composeConfigDetails, composeloader.WithSkipValidation)
+	composeConfig, err := composeloader.LoadWithContext(
+		ctx,
+		composeConfigDetails,
+		composeloader.WithSkipValidation,
+		composeloader.WithProfiles([]string{allProfilesWildcard}),
+	)
 	if err != nil {
 		return err
 	}
@@ -397,7 +487,7 @@ func extractImageRegistry(imageRef string) string {
 	return ""
 }
 
-func ValidateStackFiles(stack *portainer.Stack, securitySettings *portainer.EndpointSecuritySettings, fileService portainer.FileService, dockerClient *dockerclient.Client) error {
+func ValidateStackFiles(ctx context.Context, stack *portainer.Stack, securitySettings *portainer.EndpointSecuritySettings, fileService portainer.FileService, dockerClient *dockerclient.Client, networkAccess *NetworkAccess) error {
 	env, err := BuildEnvMap(stack)
 	if err != nil {
 		return errors.Wrap(err, "failed to build stack environment variables")
@@ -411,7 +501,7 @@ func ValidateStackFiles(stack *portainer.Stack, securitySettings *portainer.Endp
 			return errors.Wrap(err, "failed to get stack file content")
 		}
 
-		if err := IsValidStackFile(StackFileValidationConfig{
+		if err := IsValidStackFile(ctx, StackFileValidationConfig{
 			Content:          stackContent,
 			SecuritySettings: securitySettings,
 			Env:              env,
@@ -419,6 +509,7 @@ func ValidateStackFiles(stack *portainer.Stack, securitySettings *portainer.Endp
 			ProjectPath:      stack.ProjectPath,
 			StackName:        stack.Name,
 			DockerClient:     dockerClient,
+			NetworkAccess:    networkAccess,
 		}); err != nil {
 			return errors.Wrap(err, "stack config file is invalid")
 		}

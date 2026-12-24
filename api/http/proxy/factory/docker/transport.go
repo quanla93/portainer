@@ -1,27 +1,27 @@
 package docker
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/docker/client"
+	"github.com/portainer/portainer/api/http/proxy/factory/dockerhub"
 	"github.com/portainer/portainer/api/http/proxy/factory/utils"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
 	"github.com/portainer/portainer/api/logs"
 	"github.com/portainer/portainer/api/slicesx"
+	"github.com/portainer/portainer/api/stacks/stackutils"
 	"github.com/portainer/portainer/pkg/fips"
 	httprequest "github.com/portainer/portainer/pkg/libhttp/request"
 	"github.com/portainer/portainer/pkg/libhttp/ssrf"
@@ -96,17 +96,22 @@ func (transport *Transport) RoundTrip(request *http.Request) (*http.Response, er
 }
 
 var prefixProxyFuncMap = map[string]func(*Transport, *http.Request, string) (*http.Response, error){
+	"browse":     (*Transport).proxyAgentBrowseRequest,
 	"build":      (*Transport).proxyBuildRequest,
+	"commit":     (*Transport).proxyCommitRequest,
 	"configs":    (*Transport).proxyConfigRequest,
 	"containers": (*Transport).proxyContainerRequest,
 	"exec":       (*Transport).proxyExecRequest,
 	"images":     (*Transport).proxyImageRequest,
+	"key":        (*Transport).proxyAdministratorRequest,
+	"libpod":     (*Transport).proxyAdministratorRequest,
 	"networks":   (*Transport).proxyNetworkRequest,
 	"nodes":      (*Transport).proxyNodeRequest,
 	"secrets":    (*Transport).proxySecretRequest,
 	"services":   (*Transport).proxyServiceRequest,
 	"swarm":      (*Transport).proxySwarmRequest,
 	"tasks":      (*Transport).proxyTaskRequest,
+	"v1":         (*Transport).proxyAgentV1Request,
 	"v2":         (*Transport).proxyAgentRequest,
 	"volumes":    (*Transport).proxyVolumeRequest,
 }
@@ -125,6 +130,14 @@ var adminOnlyRoutes = []route{
 	{http.MethodPost, regexp.MustCompile(`^/plugins/.+/set$`)},
 	{http.MethodPost, regexp.MustCompile(`^/plugins/create$`)},
 	{http.MethodDelete, regexp.MustCompile(`^/plugins/.+$`)},
+}
+
+var agentWebsocketPrefixes = []string{"/websocket", "/v1/websocket", "/v2/websocket"}
+
+func isAgentWebsocketRoute(unversionedPath string) bool {
+	return slices.ContainsFunc(agentWebsocketPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(unversionedPath, prefix)
+	})
 }
 
 func isAdminOnlyRoute(method string, path string) bool {
@@ -162,6 +175,10 @@ func (transport *Transport) proxyDockerRequest(request *http.Request, fipsMode b
 		request.Header.Set(portainer.PortainerAgentSignatureHeader, signature)
 	}
 
+	if isAgentWebsocketRoute(unversionedPath) {
+		return transport.administratorOperation(request)
+	}
+
 	// from    : /containers/{id}/json
 	// trim to : containers/{id}/json
 	// pick    : [ containers, {id}, json ][0]
@@ -193,63 +210,82 @@ func (transport *Transport) executeDockerRequest(request *http.Request) (*http.R
 	return response, err
 }
 
+// The agent serves these routes itself, matching each as a plain prefix of the
+// path. It passes any other path under /v1 or /v2 to the engine unchanged, and
+// Podman reads v1 and v2 as API versions, so the rest is the engine's own API.
+var (
+	agentV1Routes = []string{"/v1/agents", "/v1/browse", "/v1/host", "/v1/websocket"}
+	agentV2Routes = []string{"/v2/agents", "/v2/browse", "/v2/dockerhub", "/v2/host", "/v2/kubernetes", "/v2/ping", "/v2/websocket"}
+)
+
+func hasAnyPrefix(requestPath string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool {
+		return strings.HasPrefix(requestPath, prefix)
+	})
+}
+
 func (transport *Transport) proxyAgentRequest(r *http.Request, unversionedPath string) (*http.Response, error) {
+	if !hasAnyPrefix(unversionedPath, agentV2Routes) {
+		return transport.administratorOperation(r)
+	}
+
 	requestPath := strings.TrimPrefix(unversionedPath, "/v2")
 
 	switch {
 	case strings.HasPrefix(requestPath, "/browse"):
-		// Host file browser request
-		volumeIDParameter, found := r.URL.Query()["volumeID"]
-		if !found || len(volumeIDParameter) < 1 {
-			return transport.administratorOperation(r)
-		}
-
-		volumeName := volumeIDParameter[0]
-
-		resourceID, err := transport.getVolumeResourceID(volumeName)
-		if err != nil {
-			return nil, err
-		}
-
-		// Volume browser request
-		return transport.restrictedResourceOperation(r, resourceID, volumeName, portainer.VolumeResourceControl, true)
+		return transport.proxyAgentBrowseRequest(r, requestPath)
 	case strings.HasPrefix(requestPath, "/dockerhub"):
-		requestPath, registryIdString := path.Split(r.URL.Path)
-
-		registryID, err := strconv.Atoi(registryIdString)
-		if err != nil {
-			return nil, fmt.Errorf("missing registry id: %w", err)
-		}
-
-		r.URL.Path = strings.TrimSuffix(requestPath, "/")
-
-		registry := &portainer.Registry{
-			Type: portainer.DockerHubRegistry,
-		}
-
-		if registryID != 0 {
-			registry, err = transport.dataStore.Registry().Read(portainer.RegistryID(registryID))
-			if err != nil {
-				return nil, fmt.Errorf("failed fetching registry: %w", err)
-			}
-		}
-
-		if registry.Type != portainer.DockerHubRegistry {
-			return nil, errors.New("Invalid registry type")
-		}
-
-		newBody, err := json.Marshal(registry)
-		if err != nil {
+		err := dockerhub.RewriteStatusRequest(r, transport.dataStore, nil, transport.endpoint.ID)
+		if errors.Is(err, dockerhub.ErrRegistryAccessDenied) {
+			return utils.WriteAccessDeniedResponse()
+		} else if err != nil {
 			return nil, err
 		}
-
-		r.Method = http.MethodPost
-
-		r.Body = io.NopCloser(bytes.NewReader(newBody))
-		r.ContentLength = int64(len(newBody))
 	}
 
 	return transport.executeDockerRequest(r)
+}
+
+func (transport *Transport) proxyAdministratorRequest(r *http.Request, _ string) (*http.Response, error) {
+	return transport.administratorOperation(r)
+}
+
+// The agent's v1 API takes the volume from the path: /v1/browse/{volumeID}/{action}.
+func (transport *Transport) proxyAgentV1Request(r *http.Request, unversionedPath string) (*http.Response, error) {
+	if !hasAnyPrefix(unversionedPath, agentV1Routes) {
+		return transport.administratorOperation(r)
+	}
+
+	browsePath, isBrowse := strings.CutPrefix(unversionedPath, "/v1/browse")
+	if !isBrowse {
+		return transport.executeDockerRequest(r)
+	}
+
+	volumeID, _, hasAction := strings.Cut(strings.TrimPrefix(browsePath, "/"), "/")
+	if !hasAction {
+		volumeID = ""
+	}
+
+	return transport.agentBrowseOperation(r, volumeID)
+}
+
+func (transport *Transport) proxyAgentBrowseRequest(r *http.Request, _ string) (*http.Response, error) {
+	return transport.agentBrowseOperation(r, r.URL.Query().Get("volumeID"))
+}
+
+// agentBrowseOperation browses a volume, which needs access to it, or with no
+// volume the host, which needs an administrator.
+func (transport *Transport) agentBrowseOperation(r *http.Request, volumeID string) (*http.Response, error) {
+	if volumeID == "" {
+		return transport.administratorOperation(r)
+	}
+
+	resourceID, err := transport.getVolumeResourceID(volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	return transport.restrictedResourceOperation(r, resourceID, volumeID, portainer.VolumeResourceControl, true)
 }
 
 func (transport *Transport) proxyConfigRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
@@ -263,8 +299,8 @@ func (transport *Transport) proxyConfigRequest(request *http.Request, unversione
 		return transport.rewriteOperation(request, transport.configListOperation)
 
 	default:
-		// Assume /configs/{id}
-		configID := path.Base(requestPath)
+		// Assume /configs/{id} or /configs/{id}/update
+		configID, _, _ := strings.Cut(strings.TrimPrefix(requestPath, "/configs/"), "/")
 
 		switch request.Method {
 		case http.MethodGet:
@@ -291,55 +327,97 @@ func (transport *Transport) proxyContainerRequest(request *http.Request, unversi
 		return transport.rewriteOperationWithLabelFiltering(request, transport.containerListOperation)
 
 	default:
-		// This section assumes /containers/**
-		if match, _ := path.Match("/containers/*/*", requestPath); match {
-			// Handle /containers/{id}/{action} requests
-			containerID := path.Base(path.Dir(requestPath))
-			action := path.Base(requestPath)
+		// This section assumes /containers/{id} or /containers/{id}/{action}, where {id} may contain slashes
+		containerPath, ok := strings.CutPrefix(requestPath, "/containers/")
+		if !ok {
+			return transport.executeDockerRequest(request)
+		}
 
-			if action == "json" {
-				return transport.rewriteOperation(request, transport.containerInspectOperation)
-			}
+		if request.Method == http.MethodDelete {
+			return transport.executeGenericResourceDeletionOperation(request, containerPath, containerPath, portainer.ContainerResourceControl)
+		}
 
-			if action == "update" {
-				return transport.decorateContainerUpdateOperation(request, containerID)
-			}
-
-			return transport.restrictedResourceOperation(request, containerID, containerID, portainer.ContainerResourceControl, false)
-		} else if match, _ := path.Match("/containers/*", requestPath); match {
-			// Handle /containers/{id} requests
-			containerID := path.Base(requestPath)
-
-			if request.Method == http.MethodDelete {
-				return transport.executeGenericResourceDeletionOperation(request, containerID, containerID, portainer.ContainerResourceControl)
-			}
-
-			return transport.restrictedResourceOperation(request, containerID, containerID, portainer.ContainerResourceControl, false)
-		} else if match, _ := path.Match("/containers/*/attach/ws", requestPath); match {
-			containerID := path.Base(path.Dir(path.Dir(requestPath)))
-
+		if containerID, ok := strings.CutSuffix(containerPath, "/attach/ws"); ok {
 			return transport.restrictedResourceOperation(request, containerID, containerID, portainer.ContainerResourceControl, false)
 		}
 
-		return transport.executeDockerRequest(request)
+		containerID, action := containerPath, ""
+		if i := strings.LastIndex(containerPath, "/"); i >= 0 {
+			containerID, action = containerPath[:i], containerPath[i+1:]
+		}
+
+		switch action {
+		case "json":
+			return transport.rewriteOperation(request, transport.containerInspectOperation)
+		case "update":
+			return transport.decorateContainerUpdateOperation(request, containerID)
+		}
+
+		return transport.restrictedResourceOperation(request, containerID, containerID, portainer.ContainerResourceControl, false)
 	}
+}
+
+func (transport *Transport) proxyCommitRequest(request *http.Request, _ string) (*http.Response, error) {
+	containerIDs := request.URL.Query()["container"]
+	if len(containerIDs) != 1 || containerIDs[0] == "" {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	return transport.restrictedResourceOperation(request, containerIDs[0], containerIDs[0], portainer.ContainerResourceControl, false)
 }
 
 func (transport *Transport) proxyExecRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
 	execID := path.Base(path.Dir(unversionedPath))
 
-	client, err := transport.dockerClientFactory.CreateClient(transport.endpoint, request.Header.Get(portainer.PortainerAgentTargetHeader), nil)
+	canAccess, err := transport.CanAccessExecContainer(request, request.Header.Get(portainer.PortainerAgentTargetHeader), execID)
 	if err != nil {
 		return nil, err
+	}
+
+	if !canAccess {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	return transport.executeDockerRequest(request)
+}
+
+// CanAccessExecContainer reports whether the user that issued the request can access the container
+// that owns the given exec instance
+func (transport *Transport) CanAccessExecContainer(request *http.Request, nodeName string, execID string) (bool, error) {
+	client, err := transport.dockerClientFactory.CreateClient(transport.endpoint, nodeName, nil)
+	if err != nil {
+		return false, err
 	}
 	defer logs.CloseAndLogErr(client)
 
 	execInspect, err := client.ContainerExecInspect(request.Context(), execID)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
-	return transport.restrictedResourceOperation(request, execInspect.ContainerID, execInspect.ContainerID, portainer.ContainerResourceControl, false)
+	return transport.canAccessResource(request, nodeName, execInspect.ContainerID, execInspect.ContainerID, portainer.ContainerResourceControl, false)
+}
+
+// ResolveAccessibleContainerID resolves the given container reference to its full ID when the user
+// that issued the request can access that container, and returns an empty ID otherwise
+func (transport *Transport) ResolveAccessibleContainerID(request *http.Request, nodeName string, containerID string) (string, error) {
+	client, err := transport.dockerClientFactory.CreateClient(transport.endpoint, nodeName, nil)
+	if err != nil {
+		return "", err
+	}
+	defer logs.CloseAndLogErr(client)
+
+	container, err := client.ContainerInspect(request.Context(), containerID)
+	if err != nil {
+		return "", err
+	}
+
+	canAccess, err := transport.canAccessResource(request, nodeName, container.ID, container.ID, portainer.ContainerResourceControl, false)
+	if err != nil || !canAccess {
+		return "", err
+	}
+
+	return container.ID, nil
 }
 
 func (transport *Transport) proxyServiceRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
@@ -361,10 +439,6 @@ func (transport *Transport) proxyServiceRequest(request *http.Request, unversion
 
 			if action == "update" {
 				return transport.decorateServiceUpdateOperation(request, serviceID)
-			}
-
-			if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
-				return nil, err
 			}
 
 			return transport.restrictedResourceOperation(request, serviceID, serviceID, portainer.ServiceResourceControl, false)
@@ -405,37 +479,40 @@ func (transport *Transport) proxyVolumeRequest(request *http.Request, unversione
 	}
 }
 
-func match(requestPath string, pattern string) bool {
-	ok, err := path.Match(pattern, requestPath)
-	return err == nil && ok
-}
-
 func (transport *Transport) proxyNetworkRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
 	requestPath := unversionedPath
 
-	switch {
-	case requestPath == "/networks/create":
+	switch requestPath {
+	case "/networks/create":
 		return transport.decorateGenericResourceCreationOperation(request, networkObjectIdentifier, portainer.NetworkResourceControl)
 
-	case requestPath == "/networks":
+	case "/networks":
 		return transport.rewriteOperation(request, transport.networkListOperation)
 
-	case request.Method == http.MethodPost && match(requestPath, "/networks/*/connect"),
-		request.Method == http.MethodPost && match(requestPath, "/networks/*/disconnect"):
+	case "/networks/prune":
+		return transport.administratorOperation(request)
+	}
 
-		networkID := path.Base(path.Dir(requestPath))
-		return transport.restrictedResourceOperation(request, networkID, networkID, portainer.NetworkResourceControl, false)
+	// Assume /networks/{id} or /networks/{id}/{action}, where {id} may contain slashes
+	networkID := strings.TrimPrefix(requestPath, "/networks/")
 
-	case request.Method == http.MethodGet && match(requestPath, "/networks/*"):
+	switch request.Method {
+	case http.MethodPost:
+		if id, ok := strings.CutSuffix(networkID, "/connect"); ok {
+			return transport.networkConnectionOperation(request, id)
+		}
+
+		if id, ok := strings.CutSuffix(networkID, "/disconnect"); ok {
+			return transport.networkConnectionOperation(request, id)
+		}
+
+	case http.MethodGet:
 		return transport.rewriteOperation(request, transport.networkInspectOperation)
 
-	case request.Method == http.MethodDelete && match(requestPath, "/networks/*"):
-		networkID := path.Base(requestPath)
+	case http.MethodDelete:
 		return transport.executeGenericResourceDeletionOperation(request, networkID, networkID, portainer.NetworkResourceControl)
 	}
 
-	// Assume /networks/{id}
-	networkID := path.Base(requestPath)
 	return transport.restrictedResourceOperation(request, networkID, networkID, portainer.NetworkResourceControl, false)
 }
 
@@ -450,8 +527,8 @@ func (transport *Transport) proxySecretRequest(request *http.Request, unversione
 		return transport.rewriteOperation(request, transport.secretListOperation)
 
 	default:
-		// Assume /secrets/{id}
-		secretID := path.Base(requestPath)
+		// Assume /secrets/{id} or /secrets/{id}/update
+		secretID, _, _ := strings.Cut(strings.TrimPrefix(requestPath, "/secrets/"), "/")
 
 		switch request.Method {
 		case http.MethodGet:
@@ -504,11 +581,46 @@ func (transport *Transport) proxyBuildRequest(request *http.Request, unversioned
 		return transport.administratorOperation(request)
 	}
 
+	if err := transport.authorizeBuildNetworks(request); err != nil {
+		if errors.Is(err, ErrNetworkAccessForbidden) {
+			return utils.WriteAccessDeniedResponse()
+		}
+
+		return nil, err
+	}
+
 	if err := transport.updateDefaultGitBranch(request); err != nil {
 		return nil, err
 	}
 
 	return transport.interceptAndRewriteRequest(request, buildOperation)
+}
+
+func (transport *Transport) authorizeBuildNetworks(request *http.Request) error {
+	networkModes, err := BuildNetworkModes(request)
+	if err != nil {
+		return err
+	}
+
+	networkNames := stackutils.ReferencedNetworkNames(networkModes)
+	if len(networkNames) == 0 {
+		return nil
+	}
+
+	tokenData, err := security.RetrieveTokenData(request)
+	if err != nil {
+		return err
+	}
+
+	if tokenData.Role == portainer.AdministratorRole {
+		return nil
+	}
+
+	getClient := func() (*dockerclient.Client, error) {
+		return transport.dockerClientFactory.CreateClient(transport.endpoint, request.Header.Get(portainer.PortainerAgentTargetHeader), nil)
+	}
+
+	return transport.authorizeReferencedNetworks(tokenData.ID, networkNames, getClient)
 }
 
 func (transport *Transport) updateDefaultGitBranch(request *http.Request) error {
@@ -549,27 +661,29 @@ func (transport *Transport) proxyImageRequest(request *http.Request, unversioned
 
 	switch requestPath {
 	case "/images/create":
-		return transport.replaceRegistryAuthenticationHeader(request)
+		return transport.replaceRegistryAuthenticationHeader(request, request.URL.Query().Get("fromImage"))
 	case "/images/prune":
 		return transport.administratorOperation(request)
 	default:
 		if path.Base(requestPath) == "push" && request.Method == http.MethodPost {
-			return transport.replaceRegistryAuthenticationHeader(request)
+			image := strings.TrimSuffix(strings.TrimPrefix(requestPath, "/images/"), "/push")
+
+			return transport.replaceRegistryAuthenticationHeader(request, image)
 		}
 
 		return transport.executeDockerRequest(request)
 	}
 }
 
-func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request) (*http.Response, error) {
-	if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
+func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request, image string) (*http.Response, error) {
+	if err := transport.decorateRegistryAuthenticationHeader(request, image); err != nil {
 		return nil, err
 	}
 
 	return transport.decorateGenericResourceCreationOperation(request, serviceObjectIdentifier, portainer.ServiceResourceControl)
 }
 
-func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request) error {
+func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request, image string) error {
 	accessContext, err := transport.createRegistryAccessContext(request)
 	if err != nil {
 		return err
@@ -605,7 +719,7 @@ func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.R
 		return nil
 	}
 
-	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, accessContext)
+	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, image, accessContext)
 	if err != nil {
 		return err
 	}
@@ -621,49 +735,98 @@ func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.R
 }
 
 func (transport *Transport) restrictedResourceOperation(request *http.Request, resourceID string, dockerResourceID string, resourceType portainer.ResourceControlType, volumeBrowseRestrictionCheck bool) (*http.Response, error) {
-	tokenData, err := security.RetrieveTokenData(request)
+	canAccess, err := transport.canAccessResource(request, request.Header.Get(portainer.PortainerAgentTargetHeader), resourceID, dockerResourceID, resourceType, volumeBrowseRestrictionCheck)
 	if err != nil {
 		return nil, err
 	}
 
+	if !canAccess {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	return transport.executeDockerRequest(request)
+}
+
+func (transport *Transport) canAccessResource(request *http.Request, nodeName string, resourceID string, dockerResourceID string, resourceType portainer.ResourceControlType, volumeBrowseRestrictionCheck bool) (bool, error) {
+	tokenData, err := security.RetrieveTokenData(request)
+	if err != nil {
+		return false, err
+	}
+
 	if tokenData.Role == portainer.AdministratorRole {
-		return transport.executeDockerRequest(request)
+		return true, nil
 	}
 
 	if volumeBrowseRestrictionCheck {
 		securitySettings, err := transport.fetchEndpointSecuritySettings()
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 
 		if !securitySettings.AllowVolumeBrowserForRegularUsers {
-			return utils.WriteAccessDeniedResponse()
+			return false, nil
 		}
 	}
 
 	teamMemberships, err := transport.dataStore.TeamMembership().TeamMembershipsByUserID(tokenData.ID)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
 	userTeamIDs := authorization.TeamIDs(teamMemberships)
 
 	resourceControls, err := transport.dataStore.ResourceControl().ReadAll()
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
+	getClient := func() (*dockerclient.Client, error) {
+		return transport.dockerClientFactory.CreateClient(transport.endpoint, nodeName, nil)
+	}
+
+	return transport.userCanAccessResource(tokenData.ID, userTeamIDs, resourceControls, getClient, resourceID, dockerResourceID, resourceType)
+}
+
+func (transport *Transport) userCanAccessResources(userID portainer.UserID, resourceIDs []string, resourceType portainer.ResourceControlType, getClient func() (*dockerclient.Client, error)) (bool, error) {
+	if len(resourceIDs) == 0 {
+		return true, nil
+	}
+
+	teamMemberships, err := transport.dataStore.TeamMembership().TeamMembershipsByUserID(userID)
+	if err != nil {
+		return false, err
+	}
+
+	userTeamIDs := authorization.TeamIDs(teamMemberships)
+
+	resourceControls, err := transport.dataStore.ResourceControl().ReadAll()
+	if err != nil {
+		return false, err
+	}
+
+	for _, resourceID := range resourceIDs {
+		canAccess, err := transport.userCanAccessResource(userID, userTeamIDs, resourceControls, getClient, resourceID, "", resourceType)
+		if err != nil {
+			return false, err
+		}
+
+		if !canAccess {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+func (transport *Transport) userCanAccessResource(userID portainer.UserID, userTeamIDs []portainer.TeamID, resourceControls []portainer.ResourceControl, getClient func() (*dockerclient.Client, error), resourceID string, dockerResourceID string, resourceType portainer.ResourceControlType) (bool, error) {
 	resourceControl := authorization.GetResourceControlByResourceIDAndType(resourceID, resourceType, resourceControls)
 	if resourceControl != nil {
-		if !authorization.UserCanAccessResource(tokenData.ID, userTeamIDs, resourceControl) {
-			return utils.WriteAccessDeniedResponse()
-		}
-		return transport.executeDockerRequest(request)
+		return authorization.UserCanAccessResource(userID, userTeamIDs, resourceControl), nil
 	}
 
-	client, err := transport.dockerClientFactory.CreateClient(transport.endpoint, request.Header.Get(portainer.PortainerAgentTargetHeader), nil)
+	client, err := getClient()
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	defer logs.CloseAndLogErr(client)
 
@@ -671,15 +834,12 @@ func (transport *Transport) restrictedResourceOperation(request *http.Request, r
 	// so get the real resource ID and retry with it
 	resourceID, err = getDockerResourceUUID(client, resourceType, resourceID)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
 	resourceControl = authorization.GetResourceControlByResourceIDAndType(resourceID, resourceType, resourceControls)
 	if resourceControl != nil {
-		if !authorization.UserCanAccessResource(tokenData.ID, userTeamIDs, resourceControl) {
-			return utils.WriteAccessDeniedResponse()
-		}
-		return transport.executeDockerRequest(request)
+		return authorization.UserCanAccessResource(userID, userTeamIDs, resourceControl), nil
 	}
 
 	// If we still can't find the RC by provided ID or "real" (docker-extracted) ID
@@ -690,14 +850,10 @@ func (transport *Transport) restrictedResourceOperation(request *http.Request, r
 	}
 	inheritedResourceControl, err := transport.getInheritedResourceControlFromServiceOrStack(client, dockerResourceID, resourceType, resourceControls)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
-	if inheritedResourceControl == nil || !authorization.UserCanAccessResource(tokenData.ID, userTeamIDs, inheritedResourceControl) {
-		return utils.WriteAccessDeniedResponse()
-	}
-
-	return transport.executeDockerRequest(request)
+	return inheritedResourceControl != nil && authorization.UserCanAccessResource(userID, userTeamIDs, inheritedResourceControl), nil
 }
 
 func getDockerResourceUUID(client *dockerclient.Client, resourceType portainer.ResourceControlType, resourceId string) (string, error) {

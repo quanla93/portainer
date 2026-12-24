@@ -25,8 +25,26 @@ func (r RecreatePayload) Validate(request *http.Request) error {
 	return nil
 }
 
+// @id dockerContainerRecreate
+// @summary Recreate a container
+// @description Recreates the container, optionally pulling its image first, and moves its resource control and webhook to the new container.
+// @description **Access policy**: authenticated user with access to the environment and to the container through its resource control
+// @tags docker
+// @security ApiKeyAuth
+// @security jwt
+// @accept json
+// @produce json
+// @param environmentId path int true "Environment identifier"
+// @param containerId path string true "Container identifier (full ID, short ID or name)"
+// @param body body RecreatePayload false "Recreate options"
+// @success 200 "Success"
+// @failure 400 "Invalid request"
+// @failure 403 "Permission denied to recreate the container"
+// @failure 404 "Environment or container not found"
+// @failure 500 "Server error"
+// @router /docker/{environmentId}/containers/{containerId}/recreate [post]
 func (handler *Handler) recreate(w http.ResponseWriter, r *http.Request) *httperror.HandlerError {
-	containerID, err := request.RetrieveRouteVariableValue(r, "containerId")
+	containerRef, err := request.RetrieveRouteVariableValue(r, "containerId")
 	if err != nil {
 		return httperror.BadRequest("Invalid containerId", err)
 	}
@@ -42,10 +60,17 @@ func (handler *Handler) recreate(w http.ResponseWriter, r *http.Request) *httper
 	}
 
 	if err := handler.bouncer.AuthorizedEndpointOperation(r, endpoint); err != nil {
-		return httperror.Forbidden("Permission denied to force update service", err)
+		return httperror.Forbidden("Permission denied to recreate the container", err)
 	}
 
 	agentTargetHeader := r.Header.Get(portainer.PortainerAgentTargetHeader)
+
+	container, accessErr := handler.inspectAuthorizedContainer(r, endpoint, containerRef, agentTargetHeader, "Permission denied to recreate the container")
+	if accessErr != nil {
+		return accessErr
+	}
+
+	containerID := container.ID
 
 	newContainer, err := handler.containerService.Recreate(context.TODO(), endpoint, containerID, payload.PullImage, "", agentTargetHeader)
 	if err != nil {

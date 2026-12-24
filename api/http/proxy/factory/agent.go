@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	neturl "net/url"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/crypto"
 	"github.com/portainer/portainer/api/http/proxy/factory/agent"
 	"github.com/portainer/portainer/api/internal/endpointutils"
 	"github.com/portainer/portainer/api/url"
+	"github.com/portainer/portainer/pkg/agentidentity"
 	"github.com/portainer/portainer/pkg/libhttp/ssrf"
 
 	"github.com/pkg/errors"
@@ -24,12 +26,37 @@ type ProxyServer struct {
 
 // NewAgentProxy creates a new instance of ProxyServer that wrap http requests with agent headers
 func (factory *ProxyFactory) NewAgentProxy(endpoint *portainer.Endpoint) (*ProxyServer, error) {
+	endpointURL, innerTransport, err := factory.resolveAgentProxyTarget(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	return newLocalProxyServer(endpointURL, agent.NewTransport(factory.signatureService, innerTransport))
+}
+
+// NewKubernetesDeployerAgentProxy creates a new instance of ProxyServer that
+// sends requests as the given, already-resolved identity, so callers that
+// build requests directly (outside Portainer's own HTTP middleware chain, e.g.
+// KubernetesDeployer) reach the agent as that identity.
+func (factory *ProxyFactory) NewKubernetesDeployerAgentProxy(endpoint *portainer.Endpoint, identity agentidentity.Identity) (*ProxyServer, error) {
+	endpointURL, innerTransport, err := factory.resolveAgentProxyTarget(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	transport := agentidentity.NewTransport(identity, factory.signatureService, agent.NewTransport(factory.signatureService, innerTransport))
+
+	return newLocalProxyServer(endpointURL, transport)
+}
+
+// resolveAgentProxyTarget returns the agent's URL and the transport that reaches it
+func (factory *ProxyFactory) resolveAgentProxyTarget(endpoint *portainer.Endpoint) (*neturl.URL, *http.Transport, error) {
 	urlString := endpoint.URL
 
 	if endpointutils.IsEdgeEndpoint(endpoint) {
 		tunnelAddr, err := factory.reverseTunnelService.TunnelAddr(endpoint)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed starting tunnel")
+			return nil, nil, errors.Wrap(err, "failed starting tunnel")
 		}
 
 		urlString = "http://" + tunnelAddr
@@ -37,7 +64,7 @@ func (factory *ProxyFactory) NewAgentProxy(endpoint *portainer.Endpoint) (*Proxy
 
 	endpointURL, err := url.ParseURL(urlString)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed parsing url %s", endpoint.URL)
+		return nil, nil, errors.Wrapf(err, "failed parsing url %s", endpoint.URL)
 	}
 
 	endpointURL.Scheme = "http"
@@ -46,7 +73,7 @@ func (factory *ProxyFactory) NewAgentProxy(endpoint *portainer.Endpoint) (*Proxy
 	if endpoint.TLSConfig.TLS || endpoint.TLSConfig.TLSSkipVerify {
 		tlsConfig, err := crypto.CreateTLSConfigurationFromDisk(endpoint.TLSConfig)
 		if err != nil {
-			return nil, errors.WithMessage(err, "failed generating tls configuration")
+			return nil, nil, errors.WithMessage(err, "failed generating tls configuration")
 		}
 
 		endpointURL.Scheme = "https"
@@ -63,9 +90,12 @@ func (factory *ProxyFactory) NewAgentProxy(endpoint *portainer.Endpoint) (*Proxy
 		innerTransport = ssrf.NewTransport(nil)
 	}
 
-	proxy := NewSingleHostReverseProxyWithHostHeader(endpointURL)
+	return endpointURL, innerTransport, nil
+}
 
-	proxy.Transport = agent.NewTransport(factory.signatureService, innerTransport)
+func newLocalProxyServer(endpointURL *neturl.URL, transport http.RoundTripper) (*ProxyServer, error) {
+	proxy := NewSingleHostReverseProxyWithHostHeader(endpointURL)
+	proxy.Transport = transport
 
 	proxyServer := &ProxyServer{
 		server: &http.Server{

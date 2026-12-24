@@ -79,6 +79,12 @@ definitions:
           type: string
         type: array
     type: object
+  containers.RecreatePayload:
+    properties:
+      PullImage:
+        description: PullImage if true will pull the image
+        type: boolean
+    type: object
   containers.containerGpusResponse:
     properties:
       gpus:
@@ -3561,6 +3567,11 @@ definitions:
         type: integer
       Type:
         $ref: '#/definitions/portainer.EdgeStackStatusType'
+      UpdaterPhase:
+        allOf:
+        - $ref: '#/definitions/portainer.UpdaterPhase'
+        description: UpdaterPhase is the step the updater reported, only set for agent
+          update edge stacks
       Version:
         type: integer
     type: object
@@ -4906,6 +4917,10 @@ definitions:
         description: FileVersion is the version of the stack file, used to detect
           changes
         type: integer
+      HelmConfig:
+        allOf:
+        - $ref: '#/definitions/portainer.HelmConfig'
+        description: HelmConfig is the Helm configuration used for deploying the stack
       ReferenceName:
         description: ReferenceName is the git reference (branch/tag) used for deploying
           the stack
@@ -5284,6 +5299,20 @@ definitions:
         example: true
         type: boolean
     type: object
+  portainer.UpdaterPhase:
+    enum:
+    - started
+    - pulling
+    - succeeded
+    - failed
+    - already_in_progress
+    type: string
+    x-enum-varnames:
+    - UpdaterPhaseStarted
+    - UpdaterPhasePulling
+    - UpdaterPhaseSucceeded
+    - UpdaterPhaseFailed
+    - UpdaterPhaseAlreadyInProgress
   portainer.User:
     properties:
       Id:
@@ -14945,9 +14974,9 @@ info:
     ```
   license:
     name: zlib
-    url: https://github.com/portainer/portainer/blob/develop/LICENSE
+    url: https://github.com/portainer/portainer/blob/HEAD/LICENSE
   title: PortainerCE API
-  version: 2.45.3
+  version: 2.45.6
 paths:
   /auth:
     post:
@@ -15245,6 +15274,8 @@ paths:
             $ref: '#/definitions/customtemplates.fileResponse'
         "400":
           description: Invalid request
+        "403":
+          description: Access denied to resource
         "404":
           description: Custom template not found
         "500":
@@ -15395,7 +15426,8 @@ paths:
     get:
       consumes:
       - application/json
-      description: '**Access policy**:'
+      description: '**Access policy**: authenticated user with access to the environment
+        and to the container through its resource control'
       operationId: dockerContainerGpusInspect
       parameters:
       - description: Environment identifier
@@ -15403,11 +15435,11 @@ paths:
         name: environmentId
         required: true
         type: integer
-      - description: Container identifier
+      - description: Container identifier (full ID, short ID or name)
         in: path
         name: containerId
         required: true
-        type: integer
+        type: string
       produces:
       - application/json
       responses:
@@ -15417,13 +15449,59 @@ paths:
             $ref: '#/definitions/containers.containerGpusResponse'
         "400":
           description: Bad request
+        "403":
+          description: Permission denied to access the container
         "404":
           description: Environment or container not found
         "500":
           description: Internal server error
       security:
+      - ApiKeyAuth: []
       - jwt: []
       summary: Fetch container gpus data
+      tags:
+      - docker
+  /docker/{environmentId}/containers/{containerId}/recreate:
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Recreates the container, optionally pulling its image first, and moves its resource control and webhook to the new container.
+        **Access policy**: authenticated user with access to the environment and to the container through its resource control
+      operationId: dockerContainerRecreate
+      parameters:
+      - description: Environment identifier
+        in: path
+        name: environmentId
+        required: true
+        type: integer
+      - description: Container identifier (full ID, short ID or name)
+        in: path
+        name: containerId
+        required: true
+        type: string
+      - description: Recreate options
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/containers.RecreatePayload'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Success
+        "400":
+          description: Invalid request
+        "403":
+          description: Permission denied to recreate the container
+        "404":
+          description: Environment or container not found
+        "500":
+          description: Server error
+      security:
+      - ApiKeyAuth: []
+      - jwt: []
+      summary: Recreate a container
       tags:
       - docker
   /docker/{environmentId}/dashboard:
@@ -17238,7 +17316,7 @@ paths:
         "403":
           description: Permission denied
         "404":
-          description: endpoint not found
+          description: endpoint not found, or service not found or not accessible
         "500":
           description: Server error
       security:
@@ -17582,6 +17660,10 @@ paths:
             items:
               $ref: '#/definitions/portainer.Registry'
             type: array
+        "403":
+          description: Access denied to the environment or namespace
+        "404":
+          description: Environment not found
         "500":
           description: Server error
       security:
@@ -18068,6 +18150,7 @@ paths:
       - application/json
       description: |-
         Tests connectivity for a GitOps source, applying optional overrides to the stored configuration.
+        The test ignores the name and interval fields. To send any other field, the user must be the owner of the source or an administrator. Other users can only test the stored settings.
         **Access policy**: authenticated
       operationId: GitOpsSourcesTestById
       parameters:
@@ -18076,8 +18159,9 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Optional connection overrides; omitted fields fall back to stored
-          values
+      - description: Optional changes to the stored settings, used only for this test.
+          A field that is not sent keeps its stored value. Fields other than name
+          and interval need write access to the source
         in: body
         name: body
         schema:
@@ -18092,7 +18176,8 @@ paths:
         "400":
           description: Invalid request payload
         "403":
-          description: Access denied
+          description: Access denied, or the request changes settings and the user
+            has no write access to the source
         "404":
           description: Source not found
         "500":
@@ -23612,7 +23697,7 @@ paths:
       - application/json
       description: |-
         Test connection to a registry with provided credentials
-        **Access policy**: authenticated
+        **Access policy**: administrator
       operationId: RegistryPing
       parameters:
       - description: Registry credentials to test
@@ -23630,6 +23715,8 @@ paths:
             $ref: '#/definitions/registries.registryPingResponse'
         "400":
           description: Invalid request
+        "403":
+          description: Permission denied
         "500":
           description: Server error
       security:
@@ -24040,10 +24127,11 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Environment identifier
+      - description: Environment(endpoint) identifier the stack belongs to. It can
+          only be used by an administrator to bind a legacy stack that has no environment
+          recorded.
         in: query
         name: endpointId
-        required: true
         type: integer
       - description: Stack details
         in: body
@@ -24169,9 +24257,9 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Stacks created before version 1.18.0 might not have an associated
-          environment(endpoint) identifier. Use this optional parameter to set the
-          environment(endpoint) identifier used by the stack.
+      - description: Environment(Endpoint) identifier the stack belongs to. It can
+          only be used by an administrator to bind a legacy stack that has no environment
+          recorded.
         in: query
         name: endpointId
         type: integer
@@ -24216,9 +24304,9 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Stacks created before version 1.18.0 might not have an associated
-          environment(endpoint) identifier. Use this optional parameter to set the
-          environment(endpoint) identifier used by the stack.
+      - description: Environment(Endpoint) identifier the stack belongs to. It can
+          only be used by an administrator to bind a legacy stack that has no environment
+          recorded.
         in: query
         name: endpointId
         type: integer
@@ -24265,12 +24353,6 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Stacks created before version 1.18.0 might not have an associated
-          environment(endpoint) identifier. Use this optional parameter to set the
-          environment(endpoint) identifier used by the stack.
-        in: query
-        name: endpointId
-        type: integer
       - description: Stack migration details
         in: body
         name: body
@@ -24313,7 +24395,7 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Environment identifier
+      - description: Environment(Endpoint) identifier the stack belongs to
         in: query
         name: endpointId
         required: true
@@ -24351,7 +24433,7 @@ paths:
         name: id
         required: true
         type: integer
-      - description: Environment identifier
+      - description: Environment(Endpoint) identifier the stack belongs to
         in: query
         name: endpointId
         required: true
@@ -25280,6 +25362,8 @@ paths:
           description: Permission denied
         "404":
           description: Team not found
+        "409":
+          description: A team with the same name already exists
         "500":
           description: Server error
       security:
@@ -25595,6 +25679,8 @@ paths:
           description: Permission denied
         "404":
           description: User not found
+        "409":
+          description: User is the last administrator
         "500":
           description: Server error
       security:
@@ -25670,7 +25756,7 @@ paths:
         "404":
           description: User not found
         "409":
-          description: Username already exist
+          description: Username already exist or the user is the last administrator
         "500":
           description: Server error
       security:
@@ -26284,6 +26370,10 @@ paths:
           description: OK
         "400":
           description: Bad Request
+        "403":
+          description: Forbidden
+        "404":
+          description: Not Found
         "409":
           description: Conflict
         "500":

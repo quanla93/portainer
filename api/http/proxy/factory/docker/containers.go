@@ -16,6 +16,7 @@ import (
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
 	"github.com/portainer/portainer/api/logs"
+	"github.com/portainer/portainer/api/stacks/stackutils"
 
 	"github.com/docker/docker/client"
 	"github.com/segmentio/encoding/json"
@@ -31,6 +32,7 @@ var (
 	ErrSecurityOptSettingsForbidden   = errors.New("forbidden to use security-opt settings")
 	ErrContainerCapabilitiesForbidden = errors.New("forbidden to use container capabilities")
 	ErrBindMountsForbidden            = errors.New("forbidden to use bind mounts")
+	ErrNetworkAccessForbidden         = stackutils.ErrNetworkAccessForbidden
 )
 
 type PartialMount struct {
@@ -42,6 +44,19 @@ type PartialMount struct {
 			Options map[string]string `json:"Options"`
 		} `json:"DriverConfig"`
 	} `json:"VolumeOptions"`
+}
+
+type PartialEndpointSettings struct {
+	NetworkID string `json:"NetworkID"`
+}
+
+func ReferencedContainerNetworkNames(networkMode string, endpointsConfig map[string]PartialEndpointSettings) []string {
+	candidates := []string{networkMode}
+	for name, settings := range endpointsConfig {
+		candidates = append(candidates, name, settings.NetworkID)
+	}
+
+	return stackutils.ReferencedNetworkNames(candidates)
 }
 
 func referencedVolumeNames(binds []string, mounts []PartialMount) []string {
@@ -257,17 +272,25 @@ func containerHasBlackListedLabel(containerLabels map[string]any, labelBlackList
 func (transport *Transport) decorateContainerCreationOperation(request *http.Request, resourceIdentifierAttribute string, resourceType portainer.ResourceControlType) (*http.Response, error) {
 	type PartialContainer struct {
 		HostConfig struct {
-			Privileged  bool           `json:"Privileged"`
-			PidMode     string         `json:"PidMode"`
-			Devices     []any          `json:"Devices"`
-			Sysctls     map[string]any `json:"Sysctls"`
-			SecurityOpt []string       `json:"SecurityOpt"`
-			CapAdd      []string       `json:"CapAdd"`
-			CapDrop     []string       `json:"CapDrop"`
-			Binds       []string       `json:"Binds"`
-			VolumesFrom []string       `json:"VolumesFrom"`
-			Mounts      []PartialMount `json:"Mounts"`
+			Privileged        bool           `json:"Privileged"`
+			PidMode           string         `json:"PidMode"`
+			Devices           []any          `json:"Devices"`
+			DeviceCgroupRules []string       `json:"DeviceCgroupRules"`
+			DeviceRequests    []any          `json:"DeviceRequests"`
+			Sysctls           map[string]any `json:"Sysctls"`
+			SecurityOpt       []string       `json:"SecurityOpt"`
+			MaskedPaths       []string       `json:"MaskedPaths"`
+			ReadonlyPaths     []string       `json:"ReadonlyPaths"`
+			CapAdd            []string       `json:"CapAdd"`
+			CapDrop           []string       `json:"CapDrop"`
+			Binds             []string       `json:"Binds"`
+			VolumesFrom       []string       `json:"VolumesFrom"`
+			Mounts            []PartialMount `json:"Mounts"`
+			NetworkMode       string         `json:"NetworkMode"`
 		} `json:"HostConfig"`
+		NetworkingConfig struct {
+			EndpointsConfig map[string]PartialEndpointSettings `json:"EndpointsConfig"`
+		} `json:"NetworkingConfig"`
 	}
 
 	forbiddenResponse := &http.Response{
@@ -309,7 +332,7 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			return forbiddenResponse, ErrPIDHostNamespaceForbidden
 		}
 
-		if !securitySettings.AllowDeviceMappingForRegularUsers && len(partialContainer.HostConfig.Devices) > 0 {
+		if !securitySettings.AllowDeviceMappingForRegularUsers && (len(partialContainer.HostConfig.Devices) > 0 || len(partialContainer.HostConfig.DeviceCgroupRules) > 0 || len(partialContainer.HostConfig.DeviceRequests) > 0) {
 			return forbiddenResponse, ErrDeviceMappingForbidden
 		}
 
@@ -317,21 +340,23 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			return forbiddenResponse, ErrSysCtlSettingsForbidden
 		}
 
-		if !securitySettings.AllowSecurityOptForRegularUsers && len(partialContainer.HostConfig.SecurityOpt) > 0 {
+		// Any MaskedPaths or ReadonlyPaths list, even an empty one, replaces the daemon's default /proc masking:
+		// it is what security-opt systempaths=unconfined compiles to
+		if !securitySettings.AllowSecurityOptForRegularUsers && (len(partialContainer.HostConfig.SecurityOpt) > 0 || partialContainer.HostConfig.MaskedPaths != nil || partialContainer.HostConfig.ReadonlyPaths != nil) {
 			return forbiddenResponse, ErrSecurityOptSettingsForbidden
 		}
 
 		if !securitySettings.AllowContainerCapabilitiesForRegularUsers && (len(partialContainer.HostConfig.CapAdd) > 0 || len(partialContainer.HostConfig.CapDrop) > 0) {
-			return nil, ErrContainerCapabilitiesForbidden
+			return forbiddenResponse, ErrContainerCapabilitiesForbidden
+		}
+
+		getClient := func() (*client.Client, error) {
+			agentTargetHeader := request.Header.Get(portainer.PortainerAgentTargetHeader)
+
+			return transport.dockerClientFactory.CreateClient(transport.endpoint, agentTargetHeader, nil)
 		}
 
 		if !securitySettings.AllowBindMountsForRegularUsers {
-			getClient := func() (*client.Client, error) {
-				agentTargetHeader := request.Header.Get(portainer.PortainerAgentTargetHeader)
-
-				return transport.dockerClientFactory.CreateClient(transport.endpoint, agentTargetHeader, nil)
-			}
-
 			if err := CheckContainerBindMountRestrictions(request.Context(), partialContainer.HostConfig.Binds, partialContainer.HostConfig.VolumesFrom, partialContainer.HostConfig.Mounts, getClient); err != nil {
 				if errors.Is(err, ErrBindMountsForbidden) {
 					return forbiddenResponse, err
@@ -339,6 +364,15 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 
 				return nil, err
 			}
+		}
+
+		networkNames := ReferencedContainerNetworkNames(partialContainer.HostConfig.NetworkMode, partialContainer.NetworkingConfig.EndpointsConfig)
+		if err := transport.authorizeReferencedNetworks(tokenData.ID, networkNames, getClient); err != nil {
+			if errors.Is(err, ErrNetworkAccessForbidden) {
+				return forbiddenResponse, err
+			}
+
+			return nil, err
 		}
 
 		request.Body = io.NopCloser(bytes.NewBuffer(body))

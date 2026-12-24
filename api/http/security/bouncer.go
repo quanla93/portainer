@@ -23,6 +23,26 @@ import (
 const apiKeyHeader = portainer.APIKeyHeader
 const jwtTokenHeader = "Authorization"
 
+// ContentSecurityPolicy is the Content-Security-Policy applied to Portainer responses.
+// Styles allow 'unsafe-inline' because the UI and its libraries inject inline styles.
+// Images allow any http(s) host because template, Helm chart and custom logos are user-configured URLs.
+// base-uri is 'self' rather than 'none' because the UI sets <base href> at runtime to support --base-url.
+const ContentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: https: http:; " +
+	"font-src 'self' data:; " +
+	"connect-src 'self'; " +
+	"frame-src 'none'; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'none'"
+
+// ReferrerPolicy is the Referrer-Policy applied to Portainer responses. It sends only the
+// origin on cross-origin requests and nothing on HTTPS to HTTP downgrades.
+const ReferrerPolicy = "strict-origin-when-cross-origin"
+
 type (
 	BouncerService interface {
 		PublicAccess(http.Handler) http.Handler
@@ -34,6 +54,7 @@ type (
 		EdgeComputeOperation(http.Handler) http.Handler
 
 		AuthorizedEndpointOperation(*http.Request, *portainer.Endpoint) error
+		AuthorizedEndpointOperationTx(dataservices.DataStoreTx, *http.Request, *portainer.Endpoint) error
 		AuthorizedEdgeEndpointOperation(*http.Request, *portainer.Endpoint) error
 		CookieAuthLookup(*http.Request) (*portainer.TokenData, error)
 		JWTAuthLookup(*http.Request) (*portainer.TokenData, error)
@@ -171,6 +192,11 @@ func (bouncer *RequestBouncer) AuthenticatedAccessAllowingKubeconfig(h http.Hand
 // An error is returned when access to the environments(endpoints) is denied or if the user do not have the required
 // authorization to execute the operation.
 func (bouncer *RequestBouncer) AuthorizedEndpointOperation(r *http.Request, endpoint *portainer.Endpoint) error {
+	return bouncer.AuthorizedEndpointOperationTx(bouncer.dataStore, r, endpoint)
+}
+
+// AuthorizedEndpointOperationTx is AuthorizedEndpointOperation using the given transaction
+func (bouncer *RequestBouncer) AuthorizedEndpointOperationTx(tx dataservices.DataStoreTx, r *http.Request, endpoint *portainer.Endpoint) error {
 	tokenData, err := RetrieveTokenData(r)
 	if err != nil {
 		return err
@@ -184,12 +210,12 @@ func (bouncer *RequestBouncer) AuthorizedEndpointOperation(r *http.Request, endp
 		return nil
 	}
 
-	memberships, err := bouncer.dataStore.TeamMembership().TeamMembershipsByUserID(tokenData.ID)
+	memberships, err := tx.TeamMembership().TeamMembershipsByUserID(tokenData.ID)
 	if err != nil {
 		return err
 	}
 
-	group, err := bouncer.dataStore.EndpointGroup().Read(endpoint.GroupID)
+	group, err := tx.EndpointGroup().Read(endpoint.GroupID)
 	if err != nil {
 		return err
 	}
@@ -212,7 +238,7 @@ func (bouncer *RequestBouncer) AuthorizedEdgeEndpointOperation(r *http.Request, 
 		return errors.New("missing Edge identifier")
 	}
 
-	if endpoint.EdgeID != "" && endpoint.EdgeID != edgeIdentifier {
+	if endpoint.EdgeID != edgeIdentifier {
 		return errors.New("invalid Edge identifier")
 	}
 
@@ -580,10 +606,11 @@ func MWSecureHeaders(next http.Handler, hsts, csp bool) http.Handler {
 		}
 
 		if csp {
-			w.Header().Set("Content-Security-Policy", "script-src 'self' https://js.hsforms.net https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; object-src 'none'; frame-ancestors 'none'; frame-src https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/")
+			w.Header().Set("Content-Security-Policy", ContentSecurityPolicy)
 		}
 
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", ReferrerPolicy)
 		next.ServeHTTP(w, r)
 	})
 }
