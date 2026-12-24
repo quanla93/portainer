@@ -6,16 +6,18 @@ import (
 )
 
 type normalizedGitSource struct {
-	url      string
-	username string
-	password string
+	url           string
+	username      string
+	password      string
+	tlsSkipVerify bool
 }
 
 func (a *normalizedGitSource) Equal(b *normalizedGitSource) bool {
 	return a != nil && b != nil &&
 		a.url == b.url &&
 		a.username == b.username &&
-		a.password == b.password
+		a.password == b.password &&
+		a.tlsSkipVerify == b.tlsSkipVerify
 }
 
 // normalize git source to a lighter object used to compare sources together
@@ -36,8 +38,9 @@ func normalizeGitSource(src *portainer.Source) (*normalizedGitSource, error) {
 	}
 
 	return &normalizedGitSource{
-		url:      url,
-		username: username,
-		password: password,
+		url:           url,
+		username:      username,
+		password:      password,
+		tlsSkipVerify: src.Git.TLSSkipVerify,
 	}, nil
 }

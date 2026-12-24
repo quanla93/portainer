@@ -231,7 +231,7 @@ func SaveEdgeStackStatus(tx gitSourceStore, userContext source.UserContext, work
 	return UpdateSourceSyncStatus(tx, userContext, sourceID, status, statusError)
 }
 
-// FindOrCreateGitSource returns an existing Source whose URL and authentication match cfg,
+// FindOrCreateGitSource returns an existing Source whose URL, authentication and TLS setting match src,
 // or creates a new one. Only URL, authentication, and TLSSkipVerify are stored on the Source;
 // per-stack fields (ReferenceName, ConfigFilePath, ConfigHash) belong in the Artifact.
 func FindOrCreateGitSource(tx gitSourceStore, userContext source.UserContext, src *portainer.Source) (*portainer.Source, error) {

@@ -13,7 +13,7 @@ var (
 	ErrInvalidSource       = errors.New("invalid source")
 	ErrInvalidUserContext  = errors.New("invalid user context")
 	ErrNotEnoughPermission = errors.New("not enough permissions to perform this action")
-	ErrDuplicateSource     = errors.New("a source with this URL and credentials already exists")
+	ErrDuplicateSource     = errors.New("a source with this URL, credentials and TLS setting already exists")
 )
 
 func validateUserContext(ctx UserContext) error {
@@ -96,7 +96,7 @@ func userCanReadSource(source *portainer.Source, context UserContext) bool {
 	return set.Intersection(sTeams, uTeams).Len() != 0
 }
 
-// enforceUniqueGitSource validates there are no other git sources with the same URL and credentials
+// enforceUniqueGitSource validates there are no other git sources with the same URL, credentials and TLS setting
 // It ignores itself
 func enforceUniqueGitSource(tx ServiceTx, src *portainer.Source) error {
 	if src.Type != portainer.SourceTypeGit || src.Git == nil {

@@ -61,11 +61,12 @@ type legacyStack struct {
 }
 
 // sourceDedupeKey is the identity used to detect duplicate Sources during migration.
-// Two stacks sharing the same URL and credentials must reuse the same Source record.
+// Two stacks sharing the same URL, credentials and TLS setting must reuse the same Source record.
 type sourceDedupeKey struct {
-	url      string
-	username string
-	password string
+	url           string
+	username      string
+	password      string
+	tlsSkipVerify bool
 }
 
 func gitSourceKey(cfg *gittypes.RepoConfig) sourceDedupeKey {
@@ -75,7 +76,7 @@ func gitSourceKey(cfg *gittypes.RepoConfig) sourceDedupeKey {
 		url = cfg.URL
 	}
 
-	key := sourceDedupeKey{url: url}
+	key := sourceDedupeKey{url: url, tlsSkipVerify: cfg.TLSSkipVerify}
 	if cfg.Authentication != nil {
 		key.username = cfg.Authentication.Username
 		key.password = cfg.Authentication.Password
@@ -116,7 +117,7 @@ func (m *Migrator) migrateGitConfigToSources_2_43_0() error {
 	sourcesByKey := make(map[sourceDedupeKey]portainer.SourceID, len(existingSources))
 	for _, src := range existingSources {
 		if src.Git != nil {
-			sourcesByKey[gitSourceKey(&gittypes.RepoConfig{URL: src.Git.URL, Authentication: src.Git.Authentication})] = src.ID
+			sourcesByKey[gitSourceKey(&gittypes.RepoConfig{URL: src.Git.URL, Authentication: src.Git.Authentication, TLSSkipVerify: src.Git.TLSSkipVerify})] = src.ID
 		}
 	}
 
@@ -244,7 +245,7 @@ func (m *Migrator) migrateCustomTemplateGitConfigToSources_2_43_0() error {
 	sourcesByKey := make(map[sourceDedupeKey]portainer.SourceID, len(existingSources))
 	for _, src := range existingSources {
 		if src.Git != nil {
-			sourcesByKey[gitSourceKey(&gittypes.RepoConfig{URL: src.Git.URL, Authentication: src.Git.Authentication})] = src.ID
+			sourcesByKey[gitSourceKey(&gittypes.RepoConfig{URL: src.Git.URL, Authentication: src.Git.Authentication, TLSSkipVerify: src.Git.TLSSkipVerify})] = src.ID
 		}
 	}
 
@@ -260,7 +261,7 @@ func (m *Migrator) migrateCustomTemplateGitConfigToSources_2_43_0() error {
 			TLSSkipVerify:  t.GitConfig.TLSSkipVerify,
 		}
 
-		key := gitSourceKey(&gittypes.RepoConfig{URL: cfg.URL, Authentication: cfg.Authentication})
+		key := gitSourceKey(&gittypes.RepoConfig{URL: cfg.URL, Authentication: cfg.Authentication, TLSSkipVerify: cfg.TLSSkipVerify})
 
 		var newSrcID portainer.SourceID
 

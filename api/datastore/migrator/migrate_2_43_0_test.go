@@ -705,3 +705,60 @@ func TestMigrateCustomTemplateGitConfigToSources_2_43_0_Idempotent(t *testing.T)
 	require.NoError(t, err)
 	require.Len(t, sources, 1)
 }
+
+func TestMigrateGitConfigToSources_2_43_0_KeepsTLSSetting(t *testing.T) {
+	t.Parallel()
+
+	conn := &boltdb.DbConnection{Path: t.TempDir()}
+	require.NoError(t, conn.Open())
+	defer logs.CloseAndLogErr(conn)
+
+	stackSvc, err := stack.NewService(conn)
+	require.NoError(t, err)
+	sourceSvc, err := source.NewService(conn)
+	require.NoError(t, err)
+	workflowSvc, err := workflow.NewService(conn)
+	require.NoError(t, err)
+	rcSvc, err := resourcecontrol.NewService(conn)
+	require.NoError(t, err)
+	customTemplateSvc, err := customtemplate.NewService(conn)
+	require.NoError(t, err)
+
+	m := NewMigrator(&MigratorParameters{
+		StackService:           stackSvc,
+		SourceService:          sourceSvc,
+		WorkflowService:        workflowSvc,
+		ResourceControlService: rcSvc,
+		CustomTemplateService:  customTemplateSvc,
+	})
+
+	for id, tlsSkipVerify := range map[int]bool{1: true, 2: false} {
+		cfg := &gittypes.RepoConfig{URL: "https://github.com/example/shared-repo", TLSSkipVerify: tlsSkipVerify}
+		require.NoError(t, conn.CreateObjectWithId(stack.BucketName, id, &portainer.Stack{ID: portainer.StackID(id), GitConfig: cfg}))
+		require.NoError(t, conn.CreateObjectWithId(customtemplate.BucketName, id, &portainer.CustomTemplate{ID: portainer.CustomTemplateID(id), GitConfig: cfg}))
+	}
+
+	require.NoError(t, m.migrateGitConfigToSources_2_43_0())
+	require.NoError(t, m.migrateCustomTemplateGitConfigToSources_2_43_0())
+
+	sources, err := sourceSvc.ReadAll(adminUserContext)
+	require.NoError(t, err)
+	require.Len(t, sources, 2)
+
+	tlsSettings := map[portainer.SourceID]bool{}
+	for _, src := range sources {
+		tlsSettings[src.ID] = src.Git.TLSSkipVerify
+	}
+
+	for id, tlsSkipVerify := range map[int]bool{1: true, 2: false} {
+		migratedStack, err := stackSvc.Read(portainer.StackID(id))
+		require.NoError(t, err)
+		wf, err := workflowSvc.Read(migratedStack.WorkflowID)
+		require.NoError(t, err)
+		require.Equal(t, tlsSkipVerify, tlsSettings[wf.Artifacts[0].Files[0].SourceID])
+
+		template, err := customTemplateSvc.Read(portainer.CustomTemplateID(id))
+		require.NoError(t, err)
+		require.Equal(t, tlsSkipVerify, tlsSettings[template.Artifact.Files[0].SourceID])
+	}
+}

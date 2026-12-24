@@ -273,6 +273,8 @@ func (handler *Handler) stackUpdateGit(w http.ResponseWriter, r *http.Request) *
 		return err
 	}); errors.Is(err, source.ErrNotEnoughPermission) {
 		return httperror.Forbidden("Not enough permissions to update the source of the stack", err)
+	} else if errors.Is(err, source.ErrDuplicateSource) {
+		return httperror.Conflict("A source with this URL, credentials and TLS setting already exists", err)
 	} else if err != nil {
 		return httperror.InternalServerError("Unable to persist the stack changes inside the database", err)
 	}
