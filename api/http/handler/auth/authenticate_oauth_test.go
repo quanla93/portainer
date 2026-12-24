@@ -18,8 +18,8 @@ type stubOAuthService struct {
 	username string
 }
 
-func (s stubOAuthService) Authenticate(ctx context.Context, code string, configuration *portainer.OAuthSettings) (string, error) {
-	return s.username, nil
+func (s stubOAuthService) Authenticate(ctx context.Context, code string, configuration *portainer.OAuthSettings) (string, map[string]any, error) {
+	return s.username, nil, nil
 }
 
 func TestValidateOAuth_UsernameMatching(t *testing.T) {
